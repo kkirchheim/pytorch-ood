@@ -71,3 +71,16 @@ def test_fit_structured_checks_devices(accelerator):
         detector.fit_structured([z.to(accelerator) for z in zs], y.to(accelerator))
     detector.to(accelerator).fit_structured([z.to(accelerator) for z in zs], y.to(accelerator))
     assert detector.device == accelerator
+
+
+def test_device_argument_of_predict_structured_is_deprecated():
+    g = torch.Generator().manual_seed(0)
+    z, y = _random_gaussians(60, 4, 3, g)
+    x = torch.randn(8, 4, generator=g)
+    detector = MultiMahalanobis([torch.nn.Identity()]).fit_structured([z], y)
+    expected = detector.predict_structured([x])
+
+    with pytest.warns(DeprecationWarning, match="device"):
+        scores = detector.predict_structured([x], device="cpu")
+
+    torch.testing.assert_close(scores, expected)

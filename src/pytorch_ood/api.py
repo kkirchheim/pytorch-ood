@@ -479,19 +479,19 @@ class Detector(ABC):
 
     def _fit_placed(self, fit: Callable, fit_device: torch.device, *the_set) -> None:
         """
-        Place ``the_set`` (tensors, or lists of tensors) on ``fit_device`` and call ``fit``, a
-        wrapped ``fit_<kind>`` method, with it. An out-of-memory error is raised with a hint on
-        fitting large sets.
+        Place ``the_set`` (tensors, or lists of tensors) on ``fit_device`` and call ``fit``
+        with it. An out-of-memory error is raised with a hint on fitting large sets.
 
-        Classes with ``_fit_accepts_any_device`` get the set as it is. The wrapper of ``fit``
-        moves their results to ``_device.fit_target``; where that is ``None``,
-        they are moved to ``fit_device`` here.
+        Classes with ``_fit_accepts_any_device`` get the set as it is, and their results are
+        moved afterwards to ``_device.fit_target``.
         """
         method = getattr(fit, "__name__", "fit_<kind>")
         if self._fit_accepts_any_device:
-            fallback = fit_device if _device.fit_target(self) is None else None
+            # read before the fit, which may replace the state the target is read from
+            target = _device.fit_target(self, fit_device)
             fit(*the_set)
-            self._move_fitted(fallback, method, the_set)
+            # a wrapped fit_<kind> has moved its results already; then nothing is left to move
+            self._move_fitted(target, method, the_set)
             return
         try:
             fit(*(_device.place(value, fit_device) for value in the_set))

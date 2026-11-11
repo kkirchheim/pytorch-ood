@@ -71,7 +71,8 @@ class MCM(FeaturesDetector):
         :param encoder: image feature encoder (e.g. CLIP's encode_image). Can be
             ``None`` when using ``predict_features(...)`` directly.
         :param text_embeddings: pre-computed class text embeddings, shape :math:`C \\times D`.
-            Should be L2-normalized; if not, normalization is applied internally.
+            Should be L2-normalized; if not, normalization is applied internally. They have to be
+            on the device of the image features.
         :param temperature: temperature :math:`\\tau`; the cosine similarities are divided by
             it before the softmax
         """

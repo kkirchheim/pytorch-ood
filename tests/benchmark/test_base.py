@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from pytorch_ood.api import FeaturesDetector
+from pytorch_ood.api import Detector, FeaturesDetector
 from pytorch_ood.benchmark import Benchmark
 from pytorch_ood.benchmark import base as base_module
 from pytorch_ood.detector import EnergyBased, MahalanobisODIN, MaxSoftmax
@@ -487,3 +487,24 @@ def test_evaluate_scores_cached_outputs_on_the_given_device(accelerator, monkeyp
     )
 
     assert seen == [accelerator, torch.device("cpu")]
+
+
+class CallsItsModel(Detector):
+    """A detector as a user may write it: it does not send its inputs to its model."""
+
+    def __init__(self, model):
+        self.model = model
+
+    def predict(self, x):
+        return -self.model(x).max(dim=1).values
+
+
+@requires(cuda=1)
+def test_evaluate_sends_inputs_to_the_given_device(accelerator):
+    detector = CallsItsModel(CountingLinear())
+
+    gpu = ToyBenchmark().evaluate(detector, loader_kwargs={"batch_size": 2}, device=accelerator)
+    cpu = ToyBenchmark().evaluate(CallsItsModel(CountingLinear()), loader_kwargs={"batch_size": 2})
+
+    assert next(detector.model.parameters()).device == accelerator
+    assert [r["AUROC"] for r in gpu] == pytest.approx([r["AUROC"] for r in cpu])

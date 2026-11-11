@@ -285,10 +285,16 @@ class Benchmark(ABC):
         return True
 
     @staticmethod
-    def _evaluate_raw(detector: Detector, data_loader: DataLoader) -> Dict:
+    def _evaluate_raw(
+        detector: Detector, data_loader: DataLoader, device: Optional[Device]
+    ) -> Dict:
         metrics = OODMetrics()
 
         for x, y in data_loader:
+            if device is not None:
+                # detectors of the library send inputs to their model themselves; a detector
+                # that just calls its model relies on this
+                x = x.to(device)
             scores = detector(x)
             metrics.update(scores, y.to(scores.device))
 
@@ -370,7 +376,7 @@ class Benchmark(ABC):
                 )
                 return self._evaluate_features(detector, payload, device)
 
-        return self._evaluate_raw(detector, data_loader)
+        return self._evaluate_raw(detector, data_loader, device)
 
     @overload
     def evaluate(

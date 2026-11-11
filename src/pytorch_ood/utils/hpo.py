@@ -186,11 +186,6 @@ class GridSearch:
         if cached_features or cached_logits:
             if self.detector.requires_fit:
                 z_train, y_train, fit_device = self.detector._extract(self.fit_loader)
-                if not self.detector._fit_accepts_any_device:
-                    # placed once: _fit_placed then finds them on the fit device for every
-                    # candidate. Flagged classes take the CPU set.
-                    z_train = self.detector._place(z_train, fit_device)
-                    y_train = self.detector._place(y_train, fit_device)
             z_val, y_val = _extract_all(self.val_loader, self.detector)
 
         self.results_ = []
@@ -251,6 +246,10 @@ class GridSearch:
         # Fallback: no caching possible, run the full pipeline per candidate.
         self.metric.reset()
         for x, y in self.val_loader:
+            if self.device is not None:
+                # detectors of the library send inputs to their model themselves; a detector
+                # that just calls its model relies on this
+                x = x.to(self.device)
             scores = self.detector.predict(x)
             # Non-finite scores must not be scored: custom metrics may map them to a
             # spurious perfect value.

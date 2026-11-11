@@ -500,3 +500,39 @@ def test_other_errors_are_not_taken_for_device_mismatches(fail):
         fail()
 
     assert not _device._is_device_error(error.value)
+
+
+class StreamingLayers(StructuredDetector):
+    """Takes its fit data on any device, through a fit method that no wrapper checks."""
+
+    _fit_accepts_any_device = True
+    _producer_name = "model"
+    _head_names = ("head",)
+    requires_fit = True
+
+    def __init__(self, model, head):
+        self.model = model
+        self.head = head
+        self.mu = None
+
+    def fit(self, data_loader):
+        z, y, fit_device = self._extract(data_loader)
+        self._fit_placed(self.fit_structured, fit_device, z, y)
+        return self
+
+    def fit_structured(self, z, y):
+        self.mu = z.mean(dim=0)
+        return self
+
+    def predict(self, x):
+        raise NotImplementedError
+
+
+@requires(cuda=1)
+def test_fit_that_no_wrapper_checks_puts_its_state_on_the_target(accelerator):
+    model = Model().to(accelerator)
+
+    detector = StreamingLayers(model.features, model.fc).fit(loader())
+
+    assert detector.mu.device == accelerator
+    assert detector.device == accelerator

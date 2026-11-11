@@ -33,7 +33,8 @@ class WeightedEBO(LogitsDetector):
 
     .. code-block:: python
 
-        weights = torch.nn.Linear(num_classes, 1).weight
+        # on the device of the model
+        weights = torch.nn.Linear(num_classes, 1).weight.to(device)
         detector = WeightedEBO(model, weights)
         scores = detector(images)
     """
@@ -54,7 +55,8 @@ class WeightedEBO(LogitsDetector):
         :param model: neural network :math:`f` to use, is assumed to output logits. Can be
             ``None`` when using ``predict_logits(...)`` directly.
         :param weights: tensor of shape :math:`C` or :math:`1 \\times C`, where :math:`C` is the number of classes
-            (e.g. ``Linear(C, 1).weight``). Negative entries are clipped to 0.
+            (e.g. ``Linear(C, 1).weight``), on the device of the logits. Negative entries are
+            clipped to 0.
         """
         super(WeightedEBO, self).__init__()
 

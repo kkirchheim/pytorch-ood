@@ -549,7 +549,8 @@ def extract_features(
     :param model: callable mapping inputs to outputs, which are flattened per sample
     :param device: device used for calculations. If ``None``, inputs are not moved.
     :return: tuple ``(z, y)`` with the :math:`N \\times D` outputs and the :math:`N` labels of the
-        ID samples
+        ID samples, both on the CPU. Move them to the device of a detector before you pass them
+        to its ``fit_features`` or ``fit_logits``.
     :raises ValueError: if the loader contains no ID samples (labels :math:`\\geq 0`)
     """
     # TODO: add option to buffer to GPU

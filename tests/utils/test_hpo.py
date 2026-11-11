@@ -448,3 +448,33 @@ def test_search_scores_cached_outputs_on_the_given_device(accelerator, monkeypat
     seen.clear()
     GridSearch(GEN(_model().to(accelerator)), None, val_loader, hyperparameter_space=space).run()
     assert seen and set(seen) == {torch.device("cpu")}
+
+
+class _CallsItsModel(Detector):
+    """A detector as a user may write it: it does not send its inputs to its model."""
+
+    hyperparameter_space = {"t": [0.5, 1.0, 2.0]}
+
+    def __init__(self, model):
+        self.model = model
+        self.t = 1.0
+
+    def predict(self, x):
+        return -torch.logsumexp(self.model(x) / self.t, dim=1)
+
+
+@requires(cuda=1)
+def test_search_sends_inputs_to_the_given_device(accelerator):
+    def search(**kwargs):
+        torch.manual_seed(0)
+        detector = _CallsItsModel(ClassificationModel(num_inputs=2).eval())
+        loader = DataLoader(_make_val_dataset(), batch_size=64)
+        s = GridSearch(detector, None, loader, **kwargs)
+        s.run()
+        return s
+
+    on_accelerator, on_cpu = search(device=accelerator), search()
+
+    assert next(on_accelerator.detector.model.parameters()).device == accelerator
+    assert on_accelerator.best_params_ == on_cpu.best_params_
+    assert on_accelerator.best_score_ == pytest.approx(on_cpu.best_score_)
