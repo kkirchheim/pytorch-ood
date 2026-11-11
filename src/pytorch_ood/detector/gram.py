@@ -17,7 +17,6 @@ from torch.nn import Module
 from torch.utils.data import DataLoader
 from typing_extensions import Self
 
-from .. import _device
 from ..api import (
     DetectorInfo,
     ModelNotSetException,
@@ -184,8 +183,7 @@ class Gram(StructuredDetector):
             for n, (x, y) in enumerate(_id_batches(data_loader)):
                 logits, feature_list = self._call_producer(x, call=self._create_feature_list)
                 if fit_device is None:
-                    fit_device = logits.device
-                    _device.check_fit_device(self, fit_device)
+                    fit_device = self._check_fit_device(logits)
                 # the statistics are collected on the CPU, so the labels that index them, too
                 y = y.cpu()
 
@@ -250,8 +248,8 @@ class Gram(StructuredDetector):
             norms.append(expected)
 
         # reduced on the CPU; the results go to the device the detector computes on
-        self.feature_min = _device.place(feature_min, fit_device)
-        self.feature_max = _device.place(feature_max, fit_device)
+        self.feature_min = self._place(feature_min, fit_device)
+        self.feature_max = self._place(feature_max, fit_device)
         self.layer_norm = torch.stack(norms).to(fit_device)
         return self
 
@@ -272,7 +270,9 @@ class Gram(StructuredDetector):
             raise RequiresFittingException
 
         logits, feature_list = self._call_producer(x, call=self._create_feature_list)
-        self._check_device(("feature_list", feature_list), ("logits", logits), produced=True)
+        self._check_device(
+            ("the features from `feature_layers`", feature_list), ("the logits", logits)
+        )
         return self._score(logits, feature_list)
 
     def predict_structured(self, logits: Tensor, feature_list: List[Tensor]) -> Tensor:

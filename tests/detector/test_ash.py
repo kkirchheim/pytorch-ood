@@ -1,10 +1,8 @@
 import pytest
 import torch
 
-from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector import ASH
 from pytorch_ood.detector.ash import ash_s
-from tests.helpers import requires
 
 
 def _old_in_place(x, percentile, variant):
@@ -60,16 +58,3 @@ def test_full_pruning():
     x = torch.rand(3, 4, 5, 5)
     out = ash_s(x, 1.0)
     assert torch.equal(out, torch.zeros_like(x))
-
-
-@requires(cuda=1)
-def test_head_on_accelerator_is_checked_not_moved(accelerator):
-    head = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(4 * 2 * 2, 3)).to(accelerator)
-    detector = ASH(backbone=torch.nn.Identity(), head=head)
-    maps = torch.randn(5, 4, 2, 2)
-
-    with pytest.raises(DeviceMismatchError):
-        detector.predict_feature_maps(maps)
-
-    assert detector.predict_feature_maps(maps.to(accelerator)).device == accelerator
-    assert next(head.parameters()).device == accelerator

@@ -74,6 +74,18 @@ class TestNACUE:
                 o_star=[5, 10],
             )
 
+    def test_device_argument_is_deprecated(self):
+        """``device`` has no effect any more: the detector computes where the model is."""
+        model = TinyConvClassifier(num_classes=3).eval()
+        x = torch.randn(8, 3, 16, 16)
+        loader = DataLoader(TensorDataset(x, torch.arange(8) % 3), batch_size=4)
+        expected = self._make_detector(model, layers=[model.block2]).fit(loader)(x)
+
+        with pytest.warns(DeprecationWarning, match="device"):
+            detector = NACUE(model, [model.block2], m_bins=50, alpha=10.0, o_star=10, device="cpu")
+
+        torch.testing.assert_close(detector.fit(loader)(x), expected)
+
     def test_no_hooks_or_captures_are_left(self):
         """Also when predict fails, the hooks are removed and no capture (which holds the graph of
         the batch) is kept."""

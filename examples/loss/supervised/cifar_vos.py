@@ -128,8 +128,8 @@ with torch.no_grad():
     for n, (x, y) in enumerate(test_loader):
         y, x = y.to(device), x.to(device)
         y_hat = model(x)
-        o = detector_weightedEBO.predict_features(y_hat)
-        o1 = detector_energyBased.predict_features(y_hat)
+        o = detector_weightedEBO.predict_logits(y_hat)
+        o1 = detector_energyBased.predict_logits(y_hat)
 
         metrics_weightedEBO.update(o, y)
         metrics_energyBased.update(o1, y)

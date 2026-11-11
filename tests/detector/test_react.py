@@ -4,7 +4,6 @@ import torch
 
 from pytorch_ood.detector import ReAct
 from pytorch_ood.model import WideResNet
-from tests.helpers import requires
 
 
 def test_explicit_threshold_needs_no_fit():
@@ -29,21 +28,3 @@ def test_threshold_matches_percentile():
 
     expected = float(np.percentile(feature_maps.numpy(), 90))
     assert detector.threshold == pytest.approx(expected, abs=5e-5)
-
-
-@requires(cuda=1)
-def test_fit_loader_with_model_on_accelerator(accelerator):
-    backbone = torch.nn.Conv2d(3, 4, kernel_size=3, padding=1).to(accelerator)
-    head = torch.nn.Sequential(
-        torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(), torch.nn.Linear(4, 3)
-    ).to(accelerator)
-    detector = ReAct(backbone=backbone, head=head)
-    x = torch.randn(20, 3, 8, 8)
-    loader = torch.utils.data.DataLoader(
-        torch.utils.data.TensorDataset(x, torch.zeros(20, dtype=torch.long)), batch_size=4
-    )
-
-    detector.fit(loader)
-
-    assert isinstance(detector.threshold, float)
-    assert detector(x[:5]).device == accelerator

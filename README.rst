@@ -142,7 +142,6 @@ and pooled features are reused across calls:
        res = benchmark.evaluate(
            detector,
            loader_kwargs={"batch_size": 128, "num_workers": 12},
-           device="cuda:0",
            cache=True,
            cache_dir="data/benchmark-cache",
            cache_key="cifar10-openood-wrn-cifar10-pt",

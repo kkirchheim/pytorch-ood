@@ -152,7 +152,6 @@ def fit_detectors(detectors, train_loader, calibration_loader):
             else train_loader
         )
         print(f"--> Fitting {detector_name}")
-        detector.to(device)
         detector.fit(fit_loader)
 
 
@@ -186,7 +185,6 @@ for detector_name, detector in detectors.items():
     res = benchmark.evaluate(
         detector,
         loader_kwargs=loader_kwargs,
-        device=device,
         cache=True,
         cache_dir=cache_dir,
         cache_key=cache_key,

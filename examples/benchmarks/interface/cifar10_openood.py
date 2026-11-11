@@ -37,6 +37,8 @@ benchmark = CIFAR10_OpenOOD(root="data", transform=trans, download=True)
 with torch.no_grad():
     for detector_name, detector in detectors.items():
         print(f"> Evaluating {detector_name}")
+        # ``device`` is optional here, as the model is already on it; if given, it moves the
+        # detector and its model there
         res = benchmark.evaluate(detector, loader_kwargs=loader_kwargs, device=device)
         for r in res:
             r.update({"Detector": detector_name})

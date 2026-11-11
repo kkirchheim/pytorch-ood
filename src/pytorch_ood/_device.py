@@ -18,13 +18,29 @@ import functools
 import re
 import warnings
 from dataclasses import dataclass
-from typing import Callable, Iterator, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import torch
 from torch import Tensor
 from torch.nn import Module, Parameter
 
+if TYPE_CHECKING:
+    from .api import Detector
+
 Device = Union[str, torch.device]
+
+_DOCS = "https://pytorch-ood.readthedocs.io/en/latest/info.html#devices"
 
 
 class DeviceMismatchError(RuntimeError):
@@ -34,8 +50,11 @@ class DeviceMismatchError(RuntimeError):
     names the devices and how to fix it, usually ``detector.to(device)``.
     """
 
+    # documented and re-exported there; also what tracebacks and pickle name
+    __module__ = "pytorch_ood.api"
 
-@dataclass(frozen=True)
+
+@dataclass
 class _Source:
     """One attribute that contributes to the detector's device."""
 
@@ -76,45 +95,69 @@ def _callable_device(value) -> Optional[Tuple[torch.device, str]]:
     return None
 
 
-def _declared(detector) -> Tuple[Optional[str], Tuple[str, ...]]:
+def _declared(detector: "Detector") -> Tuple[Optional[str], Tuple[str, ...]]:
     cls = type(detector)
     return getattr(cls, "_producer_name", None), tuple(getattr(cls, "_head_names", ()))
 
 
-def _is_detector(value) -> bool:
+@functools.lru_cache(maxsize=None)
+def _detector_class() -> type:
+    # api imports this module, so the import cannot be at module level; resolved once, because
+    # it runs for every attribute of a detector in every wrapped call
     from .api import Detector
 
-    return isinstance(value, Detector)
+    return Detector
 
 
-def _state_sources(value, path: str) -> Iterator[_Source]:
+_SCALARS = (bool, int, float, str)
+
+
+# called with (path, device, head, how) for each source; path is None when names are not needed
+_Add = Callable[[Optional[str], torch.device, bool, str], None]
+
+
+def _join(path: Optional[str], suffix: str) -> Optional[str]:
+    return None if path is None else path + suffix
+
+
+def _visit_state(value, path: Optional[str], add: _Add) -> None:
     if isinstance(value, Tensor):
-        yield _Source(path, value.device, False, "")
+        # PyTorch combines 0-dim CPU tensors with tensors on any device, like Python numbers
+        if value.dim() > 0 or value.device.type != "cpu":
+            add(path, value.device, False, "")
+    elif isinstance(value, _SCALARS):
+        return
     elif isinstance(value, Module):
         found = _module_device(value)
         if found is not None:
-            yield _Source(path, found[0], False, found[1])
-    elif _is_detector(value):
-        yield from sources(value, prefix=f"{path}.")
+            add(path, found[0], False, found[1])
     elif isinstance(value, (list, tuple)):
         for i, inner in enumerate(value):
-            yield from _state_sources(inner, f"{path}[{i}]")
+            _visit_state(inner, _join(path, f"[{i}]"), add)
     elif isinstance(value, dict):
         for key, inner in value.items():
-            yield from _state_sources(inner, f"{path}[{key!r}]")
+            _visit_state(inner, _join(path, f"[{key!r}]"), add)
+    elif isinstance(value, _detector_class()):
+        _visit(value, _join(path, "."), add)
 
 
-def sources(detector, prefix: str = "") -> Iterator[_Source]:
-    """Everything that defines the detector's device: its own state and its heads."""
+def _visit(detector: "Detector", prefix: Optional[str], add: _Add) -> None:
     producer, heads = _declared(detector)
     for name, value in vars(detector).items():
         if name == producer or name in heads or value is None:
             continue
-        yield from _state_sources(value, prefix + name)
+        _visit_state(value, _join(prefix, name), add)
     for name in heads:
         found = _callable_device(getattr(detector, name, None))
         if found is not None:
-            yield _Source(prefix + name, found[0], True, found[1])
+            add(_join(prefix, name), found[0], True, found[1])
+
+
+def sources(detector: "Detector") -> List[_Source]:
+    """Everything that defines the detector's device: its own state and its heads."""
+    found: List[_Source] = []
+    _visit(detector, "", lambda *source: found.append(_Source(*source)))
+    return found
 
 
 def _describe(found: Sequence[_Source]) -> str:
@@ -126,7 +169,7 @@ def _describe(found: Sequence[_Source]) -> str:
     return "\n".join(lines)
 
 
-def single_device(detector, found: Sequence[_Source]) -> Optional[torch.device]:
+def single_device(detector: "Detector", found: Sequence[_Source]) -> Optional[torch.device]:
     """
     The one device of ``found``, or ``None`` if it is empty.
 
@@ -144,10 +187,13 @@ def single_device(detector, found: Sequence[_Source]) -> Optional[torch.device]:
     return devices.pop() if devices else None
 
 
-def head_device(detector) -> Optional[torch.device]:
-    """The device of the detector's heads, if it can be read."""
-    found = [s for s in sources(detector) if s.head]
-    return found[0].device if found else None
+def head_device(detector: "Detector") -> Optional[torch.device]:
+    """The device of the detector's first head whose device can be read."""
+    for name in _declared(detector)[1]:
+        found = _callable_device(getattr(detector, name, None))
+        if found is not None:
+            return found[0]
+    return None
 
 
 # -- checking representations ---------------------------------------------------------------
@@ -161,8 +207,29 @@ def _tensors(value, name: str) -> Iterator[Tuple[str, Tensor]]:
             yield from _tensors(inner, f"{name}[{i}]")
 
 
+def _add_tensor_devices(value, out: Set[torch.device]) -> None:
+    if isinstance(value, Tensor):
+        out.add(value.device)
+    elif isinstance(value, (list, tuple)):
+        for inner in value:
+            _add_tensor_devices(inner, out)
+
+
+def on_one_device(detector: "Detector", values: Iterable) -> bool:
+    """
+    Whether the tensors in ``values`` (also in lists and tuples), the detector's own state and its
+    heads are all on one device. The cheap test of the wrapped methods, which builds no names: if
+    it fails, :func:`check_device` builds the error.
+    """
+    devices: Set[torch.device] = set()
+    for value in values:
+        _add_tensor_devices(value, devices)
+    _visit(detector, None, lambda path, device, head, how: devices.add(device))
+    return len(devices) <= 1
+
+
 def check_device(
-    detector,
+    detector: "Detector",
     arguments: Sequence[Tuple[str, object]],
     labels: Optional[Tuple[str, object]] = None,
     against_detector: bool = True,
@@ -182,7 +249,7 @@ def check_device(
     """
     found = [nt for name, value in arguments for nt in _tensors(value, name)]
     if against_detector:
-        state = list(sources(detector))
+        state = sources(detector)
         device = single_device(detector, state)
         if device is not None:
             for name, tensor in found:
@@ -196,27 +263,39 @@ def check_device(
     for name, tensor in found[1:]:
         if tensor.device != first.device:
             raise DeviceMismatchError(
-                f"{name} is on {tensor.device}, but {first_name} is on {first.device}."
+                f"{name} is on {tensor.device}, but {first_name} is on {first.device}. "
+                f"Pass them on one device, e.g. with {name}.to({str(first.device)!r})."
             )
     if labels is not None and isinstance(labels[1], Tensor) and labels[1].device != first.device:
         raise DeviceMismatchError(
             f"{labels[0]} is on {labels[1].device}, but {first_name} is on {first.device}. "
-            f"Move {labels[0]} to {first.device}."
+            f"Move {labels[0]} to {first.device} with {labels[0]}.to({str(first.device)!r})."
         )
 
 
-def _mismatch(detector, name, tensor, device, state, produced_by) -> str:
+def _mismatch(
+    detector: "Detector",
+    name: str,
+    tensor: Tensor,
+    device: torch.device,
+    state: Sequence[_Source],
+    produced_by: Optional[str],
+) -> str:
     cls = type(detector).__name__
     if produced_by is not None:
         return (
             f"The output of `{produced_by}` is on {tensor.device}, but {cls} computes on "
             f"{device}, the device of:\n{_describe(state)}\n"
-            f"Move the detector with detector.to({str(tensor.device)!r})."
+            f"Move the detector to the model with detector.to({str(tensor.device)!r})."
         )
+    producer, heads = _declared(detector)
+    holds_callables = any(getattr(detector, n, None) is not None for n in (producer, *heads) if n)
+    also = " (this also moves the model and head you gave it)" if holds_callables else ""
     return (
         f"{name} is on {tensor.device}, but {cls} computes on {device}, the device of:\n"
         f"{_describe(state)}\n"
-        f"Move {name} to {device}, or move the detector with detector.to({str(tensor.device)!r})."
+        f"Move {name} with {name}.to({str(device)!r}), or move the detector with "
+        f"detector.to({str(tensor.device)!r}){also}."
     )
 
 
@@ -247,27 +326,29 @@ def _is_device_error(error: BaseException) -> bool:
     return True
 
 
-def producer_device(detector, name: Optional[str] = None) -> Tuple[Optional[torch.device], str]:
+def producer_device(
+    detector: "Detector", name: Optional[str] = None
+) -> Tuple[Optional[torch.device], str]:
     """
     Where raw inputs are sent: the device of the producer (for a list, of its first element that
     has one), else the detector's device, else ``None``. The second value says how it was found.
     """
     name = name or _declared(detector)[0]
-    value = getattr(detector, name, None)
+    value = getattr(detector, name, None) if name else None
     items = list(enumerate(value)) if isinstance(value, (list, tuple)) else [(None, value)]
     for index, item in items:
         found = _callable_device(item)
         if found is not None:
             label = name if index is None else f"{name}[{index}]"
             return found[0], f"taken from the {found[1]} of `{label}`"
-    device = single_device(detector, list(sources(detector)))
+    device = single_device(detector, sources(detector))
     if device is not None:
         return device, f"the device of the detector, as none could be read from `{name}`"
     return None, f"no device could be read from `{name}`"
 
 
 def call_producer(
-    detector,
+    detector: "Detector",
     x: Tensor,
     call: Optional[Callable] = None,
     name: Optional[str] = None,
@@ -277,7 +358,7 @@ def call_producer(
     mismatch, the error says where the inputs were sent and why.
 
     :param call: what to call with the inputs, if not the producer itself (a slice of a list of
-        layers, a model that is called for its hooks)
+        layers, a model that is called for its hooks, a detector's own scoring function)
     :param name: attribute of the producer, defaults to ``_producer_name``
     """
     name = name or _declared(detector)[0]
@@ -295,11 +376,19 @@ def call_producer(
             if device is not None
             else f"stayed on {x.device}: {why}"
         )
-        raise DeviceMismatchError(
-            f"Calling `{name}` of {type(detector).__name__} failed with a device mismatch. "
-            f"The inputs {where}. If `{name}` computes elsewhere, move the inputs or the model "
-            f"yourself.\nOriginal error: {error}"
-        ) from error
+        cls = type(detector).__name__
+        if call is None:
+            message = (
+                f"Calling `{name}` of {cls} failed with a device mismatch. The inputs {where}. "
+                f"If `{name}` computes elsewhere, move the inputs or the model yourself."
+            )
+        else:
+            # `call` may be the detector's own scoring code, so the cause may lie there too
+            message = (
+                f"A device mismatch occurred while {cls} computed with `{name}`. "
+                f"The inputs {where}."
+            )
+        raise DeviceMismatchError(f"{message}\nOriginal error: {error}") from error
 
 
 def first_tensor(output) -> Tensor:
@@ -311,20 +400,42 @@ def first_tensor(output) -> Tensor:
     raise TypeError(f"expected a tensor or a list of tensors, got {type(output).__name__}")
 
 
-def check_fit_device(detector, fit_device: torch.device, name: Optional[str] = None) -> None:
+def check_fit_device(
+    detector: "Detector", fit_device: torch.device, name: Optional[str] = None
+) -> None:
     """
     Raise if the detector has a device and it is not the device the producer returns its output
     on. ``fit(loader)`` does not move existing state.
     """
     name = name or _declared(detector)[0]
-    state = list(sources(detector))
+    state = sources(detector)
     device = single_device(detector, state)
     if device is not None and device != fit_device:
         raise DeviceMismatchError(
             f"The output of `{name}` is on {fit_device}, but {type(detector).__name__} computes "
             f"on {device}, the device of:\n{_describe(state)}\n"
-            f"Move the detector with detector.to({str(fit_device)!r})."
+            f"Move the detector to the model with detector.to({str(fit_device)!r})."
         )
+
+
+def fit_target(
+    detector: "Detector", fit_device: Optional[torch.device] = None
+) -> Optional[torch.device]:
+    """
+    Where a fit that takes its data on any device (``_fit_accepts_any_device``) puts its results:
+    the device of the heads, else the device raw inputs are sent to (the producer's, else the
+    detector's), else ``fit_device``, else ``None`` (they stay with the data). Read it before the
+    fit: the fit may replace the state the detector's device is read from.
+    """
+    device = head_device(detector)
+    if device is not None:
+        return device
+    try:
+        device = producer_device(detector)[0]
+    except DeviceMismatchError:
+        # stale state on several devices, which the fit replaces or the next predict reports
+        device = None
+    return device if device is not None else fit_device
 
 
 # -- moving ---------------------------------------------------------------------------------
@@ -341,10 +452,14 @@ def place(value, device: Device):
 
 def _move_state(value, device: torch.device):
     if isinstance(value, Parameter):
+        if value.device == device:
+            return value
         return Parameter(value.detach().to(device), requires_grad=value.requires_grad)
     if isinstance(value, Tensor):
         return value.to(device)
-    if isinstance(value, Module) or _is_detector(value):
+    if isinstance(value, _SCALARS):
+        return value
+    if isinstance(value, Module) or isinstance(value, _detector_class()):
         return value.to(device)
     if isinstance(value, list):
         value[:] = [_move_state(inner, device) for inner in value]
@@ -358,7 +473,7 @@ def _move_state(value, device: torch.device):
     return value
 
 
-def move_own_state(detector, device: Device) -> None:
+def move_own_state(detector: "Detector", device: Device) -> None:
     """Move the detector's own state to ``device``. The producer and the heads stay."""
     device = torch.device(device)
     producer, heads = _declared(detector)
@@ -383,7 +498,7 @@ def _move_callable(value, device: torch.device) -> bool:
     return False
 
 
-def move_callables(detector, device: Device) -> None:
+def move_callables(detector: "Detector", device: Device) -> None:
     """
     Move the producer and the heads to ``device``, in place. Warns for those that cannot be
     moved: only modules, bound methods of modules and partials of those can.
@@ -412,15 +527,40 @@ def _nbytes(values: Sequence) -> int:
     return sum(t.numel() * t.element_size() for v in values for _, t in _tensors(v, ""))
 
 
-def explain_out_of_memory(detector, device: torch.device, the_set: Sequence, error: Exception):
+def explain_out_of_memory(
+    detector: "Detector",
+    device: torch.device,
+    the_set: Sequence,
+    error: Exception,
+    method: str,
+    moving: bool = False,
+):
     """
     The out-of-memory error ``error`` with a hint on fitting large sets; raise it ``from error``.
+
+    :param method: name of the fit method that was called, e.g. ``"fit_features"``
+    :param moving: whether it happened while the fitted state was moved to ``device`` (fits that
+        take their data on any device), not while fitting on it
     """
+    cls = type(detector).__name__
     gib = _nbytes(the_set) / 2**30
+    if moving:
+        what = f"moving the fitted state of {cls} to {device}"
+        fix = (
+            "Keep it on the CPU: keep the detector and its model or head on the CPU, or pin a "
+            "nearest-neighbor search to the CPU with search=TorchNearestNeighbors(device='cpu')."
+        )
+    else:
+        what = f"fitting {cls} on {device}"
+        fix = (
+            "A detector is fitted on the device of its model. To fit on the CPU, extract the "
+            f"representations yourself, call {method} with CPU tensors on a detector that is on "
+            f"the CPU, and move it with detector.to({str(device)!r}) afterwards. A "
+            "nearest-neighbor search (KNN, NNGuide) can be kept on the CPU with "
+            "search=TorchNearestNeighbors(device='cpu')."
+        )
     return type(error)(
-        f"Out of memory while fitting {type(detector).__name__} on {device}: the fit set has "
-        f"{gib:.2f} GiB. A detector is fitted on the device of its model. To fit on the CPU, "
-        "extract the representations yourself and call fit_features / fit_logits with CPU "
-        f"tensors on a detector that is on the CPU, then call detector.to({str(device)!r}).\n"
+        f"Out of memory while {what}: the fit set has {gib:.2f} GiB. {fix} "
+        f"See the section on devices in the documentation: {_DOCS}\n"
         f"Original error: {error}"
     )

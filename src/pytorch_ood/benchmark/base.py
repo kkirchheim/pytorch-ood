@@ -13,6 +13,7 @@ import torch
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 
+from pytorch_ood._device import Device
 from pytorch_ood.api import (
     BenchmarkInfo,
     Detector,
@@ -22,8 +23,6 @@ from pytorch_ood.api import (
 )
 from pytorch_ood.metrics import OODMetrics
 from pytorch_ood.utils import TensorBuffer
-
-Device = Union[str, torch.device]
 
 _CACHE_VERSION = 2
 
@@ -107,14 +106,6 @@ class Benchmark(ABC):
             return detectors, True
 
         raise TypeError("detector must be a Detector or a sequence of Detector instances")
-
-    @staticmethod
-    def _get_logits_producer(detector: LogitsDetector):
-        return getattr(detector, "model", None)
-
-    @staticmethod
-    def _get_features_producer(detector: FeaturesDetector):
-        return getattr(detector, "encoder", None)
 
     @staticmethod
     def _producer_identity(producer, known: Dict) -> Optional[str]:
@@ -204,7 +195,6 @@ class Benchmark(ABC):
         split: str,
         dataset_name: str,
         representation: str,
-        producer,
         detector: Detector,
         data_loader: DataLoader,
         cache: bool,
@@ -214,6 +204,7 @@ class Benchmark(ABC):
         identities: Dict,
     ) -> Dict:
         self._ensure_cache_state()
+        producer = getattr(detector, detector._producer_name)
         # a bound method is a new object on every access, so its id says nothing: use its parts
         owner = getattr(producer, "__self__", producer)
         local_key = (representation, id(owner), getattr(producer, "__func__", None))
@@ -306,10 +297,10 @@ class Benchmark(ABC):
     @staticmethod
     def _on_target(detector: Detector, cached: Tensor, device: Optional[Device]) -> Tensor:
         """
-        A cached representation where the detector scores it: on the device of the detector,
-        else on ``device``, else where it is. The cached tensor itself stays on the CPU.
+        A copy of a cached representation where the detector scores it, see
+        ``Detector._scoring_device``. The cached tensor itself stays on the CPU.
         """
-        target = detector.device or device
+        target = detector._scoring_device(device)
         return cached if target is None else cached.to(target)
 
     def _evaluate_logits(
@@ -349,12 +340,10 @@ class Benchmark(ABC):
             detector.to(device)
 
         if self._supports_cached_logits(detector):
-            producer = self._get_logits_producer(detector)
             payload = self._get_representation_cache(
                 split="eval",
                 dataset_name=dataset_name,
                 representation="logits",
-                producer=producer,
                 detector=detector,
                 data_loader=data_loader,
                 cache=cache,
@@ -366,13 +355,11 @@ class Benchmark(ABC):
             return self._evaluate_logits(detector, payload, device)
 
         if self._supports_cached_features(detector):
-            producer = self._get_features_producer(detector)
-            if producer is not None:
+            if getattr(detector, "encoder", None) is not None:
                 payload = self._get_representation_cache(
                     split="eval",
                     dataset_name=dataset_name,
                     representation="features",
-                    producer=producer,
                     detector=detector,
                     data_loader=data_loader,
                     cache=cache,
@@ -435,9 +422,9 @@ class Benchmark(ABC):
         Only logits detectors (using ``model``) and pooled-feature detectors (using
         ``encoder``) can reuse cached representations; all other detectors run the full
         pipeline. Detectors are not fitted by this method, call ``fit()`` beforehand. They stay
-        on their device, unless ``device`` is given. This method does not change the train or eval mode of their
-        ``model``, ``encoder`` or ``backbone``, and warns once per benchmark if one of them is in
-        training mode. The metrics are those computed by
+        on their device, unless ``device`` is given. This method does not change the train or
+        eval mode of their ``model``, ``encoder`` or ``backbone``, and warns once per benchmark
+        if one of them is in training mode. The metrics are those computed by
         :class:`~pytorch_ood.metrics.OODMetrics`. Each OOD dataset in ``ood_names`` is evaluated
         together with the ID test data.
 

@@ -1,11 +1,8 @@
 import warnings
 
-import pytest
 import torch
 
-from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector.klmatching import KLMatching
-from tests.helpers import requires
 
 
 class TestKLMatching:
@@ -80,14 +77,3 @@ class TestKLMatching:
         test[:, 2] += 5  # predicted as class 2
         scores = detector.predict_logits(test)
         torch.testing.assert_close(scores, self._paper_scores(test, self._paper_dists(logits)))
-
-
-@requires(cuda=1)
-def test_fitted_state_is_on_the_device_of_the_logits(accelerator):
-    logits = torch.randn(60, 4, device=accelerator)
-    detector = KLMatching(None).fit_logits(logits)
-
-    assert all(d.device == accelerator for d in detector.dists.values())
-    assert detector.device == accelerator
-    with pytest.raises(DeviceMismatchError):
-        detector.predict_logits(logits.cpu())

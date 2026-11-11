@@ -7,6 +7,7 @@
     :exclude-members:
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
@@ -139,6 +140,7 @@ class NACUE(GradientDetector):
         alpha: Union[float, Sequence[float]] = 100.0,
         o_star: Union[int, Sequence[int]] = 50,
         feature_reduce: Optional[Callable[[Tensor], Tensor]] = None,
+        device: Optional[Union[str, torch.device]] = None,
     ):
         """
         :param model: A classifier that returns logits of shape :math:`B \\times C`, where :math:`B` denotes the batch size and
@@ -154,7 +156,15 @@ class NACUE(GradientDetector):
         :param feature_reduce: Function mapping a layer output tensor to a 2D tensor of shape :math:`B \\times N`, where :math:`B`
                               denotes the batch size and :math:`N` the number of neurons. Defaults to: identity for tensors of
                               shape :math:`B \\times N`, spatial mean for tensors of shape :math:`B \\times C \\times H \\times W`, otherwise flatten.
+        :param device: Deprecated and ignored, the device of ``model`` is used. Will be removed.
         """
+        if device is not None:
+            warnings.warn(
+                "NACUE(device=...) has no effect, the device of the model is used, and the argument "
+                "will be removed.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.model = model
         self.layers = list(layers)
         self.feature_reduce = feature_reduce or _default_feature_reduce

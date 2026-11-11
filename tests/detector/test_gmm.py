@@ -1,9 +1,6 @@
-import pytest
 import torch
 
-from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector import GMM
-from tests.helpers import requires
 
 
 def _classes(sizes=(100, 400, 300, 50), scales=(0.3, 1.0, 3.0, 0.5), dim=8, seed=0):
@@ -48,16 +45,3 @@ def test_fewer_samples_than_dimensions():
     z, y = _classes(sizes=(5, 5), scales=(1.0, 1.0), dim=32)
     scores = GMM(None).fit_features(z, y).predict_features(torch.randn(10, 32))
     assert torch.isfinite(scores).all()
-
-
-@requires(cuda=1)
-def test_fitted_state_is_on_the_device_of_the_features(accelerator):
-    z = torch.randn(60, 4, device=accelerator)
-    y = torch.arange(60, device=accelerator) % 3
-    detector = GMM(None).fit_features(z, y)
-
-    for name in ("_mu", "_precision", "_log_det", "_log_weights"):
-        assert getattr(detector, name).device == accelerator, name
-    assert detector.device == accelerator
-    with pytest.raises(DeviceMismatchError):
-        detector.predict_features(z.cpu())

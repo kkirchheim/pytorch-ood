@@ -65,7 +65,6 @@ class LTS(FeaturesDetector):
     )
 
     requires_fit = False
-
     _head_names = ("head",)
 
     def __init__(

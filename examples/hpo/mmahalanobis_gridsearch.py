@@ -83,6 +83,8 @@ detector.hyperparameter_space = {"alpha": alpha_candidates}
 
 # %%
 # Select the best weighting on the validation set.
+# ``device`` is optional here, as the model is already on it; if given, it moves the detector
+# and its model there
 search = GridSearch(detector, fit_loader=fit_loader, val_loader=val_loader, device=device)
 best = search.run()
 

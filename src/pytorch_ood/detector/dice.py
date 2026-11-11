@@ -70,16 +70,16 @@ class DICE(FeaturesDetector):
         """
         :param encoder: feature encoder. Can be ``None`` when using
             ``fit_features(...)`` and ``predict_features(...)`` directly.
-        :param w: weights of last layer, shape :math:`C \\times D`
-        :param b: bias of last layer, shape :math:`C`
+        :param w: weights of last layer, shape :math:`C \\times D`; a copy is stored
+        :param b: bias of last layer, shape :math:`C`; a copy is stored
         :param p: fraction in :math:`[0, 1]` of the weight contributions (mean ID activation times weight) that
             are masked out, starting from the smallest
         :param detector: maps the logits of the masked head to outlier scores. Default is
             :meth:`EnergyBased.score <pytorch_ood.detector.EnergyBased.score>`.
         """
         self.encoder = encoder
-        self.weight = w.detach()
-        self.bias = b.detach()
+        self.weight = w.detach().clone()
+        self.bias = b.detach().clone()
         self.p = _check_fraction("p", p)
         self.detector = detector or EnergyBased.score
 

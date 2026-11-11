@@ -1,9 +1,9 @@
 import pytest
 import torch
 
-from pytorch_ood.api import DeviceMismatchError, RequiresFittingException
+from pytorch_ood.api import RequiresFittingException
 from pytorch_ood.detector import RMD, Mahalanobis, MahalanobisODIN, MultiMahalanobis
-from tests.helpers import points_with_covariance, requires
+from tests.helpers import points_with_covariance
 
 
 def test_half_squared_distance_to_closest_center():
@@ -267,49 +267,3 @@ def test_parameters_set_by_hand_require_fit(detector, parameters, predict):
 
     with pytest.raises(RequiresFittingException):
         predict(detector)
-
-
-def test_odin_leaves_no_gradients_on_the_encoder():
-    torch.manual_seed(0)
-    encoder = torch.nn.Linear(6, 4)
-    y = torch.arange(60) % 3
-    with torch.no_grad():
-        z = encoder(torch.randn(60, 6) + 2 * torch.randn(3, 6)[y])
-    detector = MahalanobisODIN(encoder, eps=0.01).fit_features(z, y)
-
-    detector.predict(torch.randn(8, 6))
-
-    assert [n for n, p in encoder.named_parameters() if p.grad is not None] == []
-
-
-@requires(cuda=1)
-@pytest.mark.parametrize("cls", [Mahalanobis, RMD, MahalanobisODIN])
-def test_fitted_state_is_on_the_device_of_the_features(cls, accelerator):
-    z, y = points_with_covariance(
-        torch.tensor([[0.0, 0.0], [4.0, 0.0]]), torch.tensor([1.0, 0.25])
-    )
-    detector = cls(None).fit_features(z.to(accelerator), y.to(accelerator))
-
-    base = detector._base if cls is MahalanobisODIN else detector
-    names = ["mu", "cov", "precision", "_whitening", "_whitened_mu"]
-    if cls is RMD:
-        names += ["background_mu", "background_cov", "background_precision"]
-        names += ["_background_whitening", "_background_whitened_mu"]
-    for name in names:
-        assert getattr(base, name).device == accelerator, name
-    assert detector.device == accelerator
-    with pytest.raises(DeviceMismatchError):
-        base.predict_features(z)
-
-
-@requires(cuda=1)
-def test_odin_perturbs_on_the_device_of_the_encoder(accelerator):
-    torch.manual_seed(0)
-    encoder = torch.nn.Linear(6, 4).to(accelerator)
-    y = torch.arange(60, device=accelerator) % 3
-    with torch.no_grad():
-        z = encoder(torch.randn(60, 6, device=accelerator))
-    detector = MahalanobisODIN(encoder, eps=0.01).fit_features(z, y)
-
-    # a CPU input is sent to the encoder
-    assert detector.predict(torch.randn(8, 6)).device == accelerator

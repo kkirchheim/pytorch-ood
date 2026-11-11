@@ -15,7 +15,6 @@ from torch.nn import Module
 from torch.utils.data import DataLoader
 from typing_extensions import Self
 
-from .. import _device
 from ..api import (
     DetectorInfo,
     ModelNotSetException,
@@ -144,16 +143,17 @@ class MultiMahalanobis(StructuredDetector):
             for x, y in _id_batches(data_loader):
                 pooled = self._call_producer(x, call=self._pooled_features)
                 if fit_device is None:
-                    fit_device = _device.first_tensor(pooled).device
-                    _device.check_fit_device(self, fit_device)
+                    fit_device = self._check_fit_device(pooled)
                 for buffer, z in zip(zs, pooled):
                     buffer.append(z.cpu())
                 ys.append(y.cpu())
 
         log.debug(f"Extracted features of {len(self.model)} layers.")
-        self._fit_placed(
-            self.fit_structured, fit_device, [torch.cat(z) for z in zs], torch.cat(ys)
-        )
+        # the chunks are freed once concatenated, so that the data is not held twice
+        per_layer = [torch.cat(z) for z in zs]
+        labels = torch.cat(ys)
+        del zs, ys
+        self._fit_placed(self.fit_structured, fit_device, per_layer, labels)
         return self
 
     def fit_structured(self, zs: List[Tensor], y: Tensor) -> Self:
@@ -170,7 +170,7 @@ class MultiMahalanobis(StructuredDetector):
         :raises DeviceMismatchError: if ``zs`` is not on the detector's device or ``y`` not on the
             device of ``zs``
         """
-        _device.check_device(self, [("zs", zs)], labels=("y", y))
+        self._check_device(("zs", zs), labels=("y", y))
         zs, y = _id_rows_for_fit(zs, y)
 
         classes = y.unique()

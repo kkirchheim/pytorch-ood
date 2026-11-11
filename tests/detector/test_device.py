@@ -106,18 +106,30 @@ def test_device_is_none_without_tensors_and_head():
 
 
 def test_producer_is_not_part_of_the_device():
-    detector = Centroid(Model().to(META).features, weight=torch.ones(()))
+    detector = Centroid(Model().to(META).features, weight=torch.ones(1))
 
     assert detector.device == CPU
 
 
 def test_device_is_read_from_own_tensors_on_every_access():
-    detector = Centroid(None, weight=torch.ones(()))
+    detector = Centroid(None, weight=torch.ones(1))
     assert detector.device == CPU
 
     detector.weight = detector.weight.to(META)
 
     assert detector.device == META
+
+
+def test_zero_dim_cpu_tensor_does_not_define_the_device_but_is_moved():
+    # PyTorch lets a 0-dim CPU tensor combine with tensors on any device
+    detector = Centroid(None, weight=torch.tensor(2.0))
+    assert detector.device is None
+
+    detector.mu = torch.zeros(3, device=META)
+    assert detector.device == META
+
+    detector.to(META)
+    assert detector.weight.device == META
 
 
 @pytest.mark.parametrize(
@@ -126,8 +138,9 @@ def test_device_is_read_from_own_tensors_on_every_access():
         lambda m: m.fc,
         lambda m: m.fc.forward,
         lambda m: functools.partial(m.fc.forward),
+        lambda m: nn.BatchNorm1d(2, affine=False).to(META),
     ],
-    ids=["module", "bound method", "partial"],
+    ids=["module", "bound method", "partial", "module with buffers only"],
 )
 def test_head_is_part_of_the_device(head):
     model = Model().to(META)
@@ -141,33 +154,47 @@ def test_head_without_readable_device_is_ignored():
     assert WithHead(model.features, lambda z: model.fc(z)).device is None
 
 
-def test_state_on_two_devices_raises_and_names_both():
-    detector = Centroid(None, weight=torch.ones(()))
-    detector.mu = torch.zeros(3, device=META)
-
-    with pytest.raises(DeviceMismatchError) as error:
-        detector.device
-
-    assert "weight: cpu" in str(error.value) and "mu: meta" in str(error.value)
-    assert "detector.to(" in str(error.value)
-
-
-def test_state_and_head_on_two_devices_raise():
-    detector = WithHead(None, Model().fc)
-    detector.mu = torch.zeros(3, device=META)
-
-    with pytest.raises(DeviceMismatchError, match="your head"):
-        detector.device
-
-
-def test_nested_detector_and_containers_are_part_of_the_device():
+def test_nested_detector_is_part_of_the_device():
     outer = Centroid(None)
-    outer.inner = Centroid(None, weight=torch.ones((), device=META))
+    outer.inner = Centroid(None, weight=torch.ones(1, device=META))
+
     assert outer.device == META
 
+
+def _two_tensors():
+    detector = Centroid(None, weight=torch.ones(1))
+    detector.mu = torch.zeros(3, device=META)
+    return detector
+
+
+def _tensor_and_head():
+    detector = WithHead(None, Model().fc)
+    detector.mu = torch.zeros(3, device=META)
+    return detector
+
+
+def _nested_and_containers():
+    outer = Centroid(None)
+    outer.inner = Centroid(None, weight=torch.ones(1, device=META))
     outer.stats = [{"a": torch.zeros(1)}]
-    with pytest.raises(DeviceMismatchError, match=r"inner\.weight: meta"):
-        outer.device
+    return outer
+
+
+@pytest.mark.parametrize(
+    "build, named",
+    [
+        (_two_tensors, ["weight: cpu", "mu: meta"]),
+        (_tensor_and_head, ["head: cpu (your head", "mu: meta (held by the detector"]),
+        (_nested_and_containers, ["inner.weight: meta", "stats[0]['a']: cpu"]),
+    ],
+    ids=["two tensors", "tensor and head", "nested detector and containers"],
+)
+def test_sources_on_two_devices_raise_and_are_named(build, named):
+    with pytest.raises(DeviceMismatchError) as error:
+        build().device
+
+    for text in named + ["detector.to("]:
+        assert text in str(error.value)
 
 
 # --- to() ---------------------------------------------------------------------------------------
@@ -188,11 +215,21 @@ def test_to_moves_state_model_and_head():
 
 def test_to_moves_nested_detectors():
     outer = Centroid(None)
-    outer.inner = Centroid(None, weight=torch.ones(()))
+    outer.inner = Centroid(None, weight=torch.ones(1))
 
     outer.to(META)
 
     assert outer.inner.weight.device == META
+
+
+def test_to_replaces_a_parameter_only_if_it_moves():
+    weight = nn.Parameter(torch.ones(2))
+    detector = Centroid(None, weight=weight)
+
+    assert detector.to(CPU).weight is weight
+
+    detector.to(META)
+    assert isinstance(detector.weight, nn.Parameter) and detector.weight.device == META
 
 
 def test_to_on_a_detector_that_holds_nothing_remembers_nothing():
@@ -202,19 +239,26 @@ def test_to_on_a_detector_that_holds_nothing_remembers_nothing():
     assert detector.fit_features(torch.randn(4, 3), torch.zeros(4)).device == CPU
 
 
-def test_to_warns_for_a_callable_it_cannot_move():
+@pytest.mark.parametrize(
+    "build, name",
+    [
+        (lambda m: Centroid(lambda x: m.features(x), weight=torch.ones(1)), "encoder"),
+        (lambda m: WithHead(None, lambda z: m.fc(z)), "head"),
+    ],
+    ids=["model", "head"],
+)
+def test_to_warns_for_a_callable_it_cannot_move(build, name):
     model = Model()
-    detector = Centroid(lambda x: model.features(x), weight=torch.ones(()))
+    detector = build(model)
 
-    with pytest.warns(UserWarning, match="could not move `encoder`"):
+    with pytest.warns(UserWarning, match=f"could not move `{name}`"):
         detector.to(META)
 
-    assert detector.weight.device == META
-    assert next(model.parameters()).device == CPU
+    assert {p.device for p in model.parameters()} == {CPU}
 
 
 def test_to_does_not_warn_for_plain_functions_that_are_not_declared():
-    detector = Centroid(Model().features, weight=torch.ones(()))
+    detector = Centroid(Model().features, weight=torch.ones(1))
     detector.score = lambda z: z
 
     with warnings.catch_warnings():
@@ -226,7 +270,7 @@ def test_to_does_not_warn_for_plain_functions_that_are_not_declared():
 
 
 def test_representation_on_another_device_raises_and_nothing_is_moved():
-    detector = Centroid(None).fit_features(torch.randn(4, 3), torch.zeros(4))
+    detector = Centroid(Model().features).fit_features(torch.randn(4, 3), torch.zeros(4))
     z = torch.randn(2, 3, device=META)
 
     with pytest.raises(DeviceMismatchError) as error:
@@ -234,20 +278,20 @@ def test_representation_on_another_device_raises_and_nothing_is_moved():
 
     message = str(error.value)
     assert "z is on meta" in message and "mu: cpu" in message
-    assert "Move z to cpu" in message and "detector.to('meta')" in message
+    assert "z.to('cpu')" in message and "detector.to('meta') (this also moves" in message
     assert detector.mu.device == CPU
 
 
-def test_fit_representation_on_another_device_raises():
-    detector = Centroid(None, weight=torch.ones(()))
+@pytest.mark.parametrize(
+    "z_on, y_on, expected",
+    [(META, META, "z is on meta"), (CPU, META, "y is on meta, but z is on cpu")],
+    ids=["representation", "labels"],
+)
+def test_fit_data_on_another_device_raises(z_on, y_on, expected):
+    detector = Centroid(None, weight=torch.ones(1))
 
-    with pytest.raises(DeviceMismatchError, match="z is on meta"):
-        detector.fit_features(torch.randn(4, 3, device=META), torch.zeros(4, device=META))
-
-
-def test_labels_on_another_device_than_the_representation_raise():
-    with pytest.raises(DeviceMismatchError, match="y is on meta, but z is on cpu"):
-        Centroid(None).fit_features(torch.randn(4, 3), torch.zeros(4, device=META))
+    with pytest.raises(DeviceMismatchError, match=expected):
+        detector.fit_features(torch.randn(4, 3, device=z_on), torch.zeros(4, device=y_on))
 
 
 def test_detector_without_a_device_takes_representations_as_they_come():
@@ -271,6 +315,22 @@ def test_features_for_a_head_on_another_device_raise():
         detector.predict_features(torch.randn(2, 3))
 
 
+@pytest.mark.parametrize(
+    "build, given, expected",
+    [
+        (lambda m: Centroid(None, weight=torch.ones(1, device=META)), None, META),
+        (lambda m: Centroid(m.features), CPU, CPU),
+        (lambda m: WithHead(m.features, lambda z: m.fc(z)), None, META),
+        (lambda m: Centroid(m.features), None, None),
+    ],
+    ids=["detector device", "given device", "lambda head: the model's device", "no device"],
+)
+def test_drivers_send_cached_representations_to_the_scoring_device(build, given, expected):
+    detector = build(Model().to(META))
+
+    assert detector._scoring_device(given) == expected
+
+
 # --- fit(loader) and raw inputs -----------------------------------------------------------------
 
 
@@ -284,12 +344,12 @@ def test_fit_creates_state_where_the_model_returns_its_output(accelerator):
 
 @requires(cuda=1)
 def test_fit_raises_if_the_detector_is_elsewhere_than_the_model(accelerator):
-    detector = Centroid(Model().to(accelerator).features, weight=torch.ones(()))
+    detector = Centroid(Model().to(accelerator).features, weight=torch.ones(1))
 
-    with pytest.raises(DeviceMismatchError, match="output of `encoder` is on cuda:0") as error:
+    with pytest.raises(DeviceMismatchError, match=f"output of `encoder` is on {accelerator}") as e:
         detector.fit(loader())
 
-    assert "weight: cpu" in str(error.value) and "detector.to('cuda:0')" in str(error.value)
+    assert "weight: cpu" in str(e.value) and f"detector.to('{accelerator}')" in str(e.value)
     assert detector.to(accelerator).fit(loader()).device == accelerator
 
 
@@ -299,7 +359,7 @@ def test_predict_raises_if_the_model_was_moved_after_fit(accelerator):
     detector = Centroid(model.features).fit(loader())
     model.to(accelerator)
 
-    with pytest.raises(DeviceMismatchError, match="output of `encoder` is on cuda:0"):
+    with pytest.raises(DeviceMismatchError, match=f"output of `encoder` is on {accelerator}"):
         detector(torch.randn(2, 4))
 
     assert detector.to(accelerator)(torch.randn(2, 4)).device == accelerator
@@ -315,47 +375,88 @@ def test_inputs_for_a_lambda_go_to_the_device_of_the_detector(accelerator):
     assert detector(torch.randn(2, 4)).device == accelerator
 
 
-@requires(cuda=1)
-def test_failing_model_call_says_where_the_inputs_were_sent(accelerator):
-    model = Model().to(accelerator)
-    detector = Centroid(lambda x: model.features(x))
+@pytest.mark.parametrize("own_code", [False, True], ids=["model called", "detector code"])
+def test_device_error_in_a_model_call_says_where_the_inputs_were_sent(own_code):
+    def fail(x):
+        raise RuntimeError("Expected all tensors to be on the same device, but found two")
+
+    detector = Centroid(fail)
 
     with pytest.raises(DeviceMismatchError) as error:
-        detector.fit(loader())
+        detector._call_producer(torch.zeros(1, 4), call=fail if own_code else None)
 
-    assert "stayed on cpu" in str(error.value) and "no device could be read" in str(error.value)
+    message = str(error.value)
+    assert "stayed on cpu: no device could be read from `encoder`" in message
+    # code of the detector may cause the mismatch itself, so the fix is not named there
+    assert ("move the inputs or the model yourself" in message) != own_code
     assert isinstance(error.value.__cause__, RuntimeError)
 
 
+def _on(device):
+    return torch.randn(4, 3, device=device), torch.zeros(4, device=device)
+
+
+def _stale_state(model, accelerator):
+    # no device can be read from the head or the model, and the state is on two devices
+    detector = Streaming(None, lambda z: model.fc(z))
+    detector.weight = torch.ones(1, device=accelerator)
+    detector.mu = torch.zeros(3)
+    return detector.fit_features(*_on(accelerator)), accelerator
+
+
 @requires(cuda=1)
-def test_fit_that_accepts_any_device_gets_the_set_on_the_cpu(accelerator):
-    model = Model().to(accelerator)
+@pytest.mark.parametrize(
+    "fit",
+    [
+        lambda m, a: (Streaming(m.features, m.fc).fit(loader()), CPU),
+        lambda m, a: (Streaming(m.features, lambda z: m.fc(z)).fit(loader()), CPU),
+        lambda m, a: (Streaming(m.features).fit_features(*_on(CPU)), CPU),
+        lambda m, a: (Streaming(lambda x: m.features(x.to(a))).fit(loader()), CPU),
+        lambda m, a: (Streaming(None).fit_features(*_on(a)), a),
+        _stale_state,
+    ],
+    ids=["head", "lambda head", "direct", "only the fit device", "no target", "stale state"],
+)
+def test_fit_that_accepts_any_device_puts_its_state_on_the_target(fit, accelerator):
+    # the target: the heads' device, else the model's (or the detector's), else the fit device,
+    # else the state stays with the data
+    detector, seen_on = fit(Model().to(accelerator), accelerator)
 
-    with_head = Streaming(model.features, model.fc).fit(loader())
-    without_head = Streaming(model.features).fit(loader())
-    direct = Streaming(None, model.fc).fit_features(torch.randn(4, 3), torch.zeros(4))
-
-    for detector in (with_head, without_head, direct):
-        assert detector.seen_on == CPU
-        assert detector.mu.device == accelerator
+    assert detector.seen_on == seen_on
+    assert detector.mu.device == accelerator
+    assert detector.device == accelerator
 
 
-def test_fit_that_accepts_any_device_keeps_state_with_the_data_without_a_head():
-    detector = Streaming(None).fit_features(torch.randn(4, 3), torch.zeros(4))
-
-    assert detector.mu.device == CPU
+def _raise_out_of_memory(*args):
+    raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
 
 
-def test_out_of_memory_in_fit_gets_a_hint():
+def _out_of_memory_when_fitting():
     detector = Centroid(Model().features)
+    detector._fit_placed(_raise_out_of_memory, CPU, torch.zeros(8, 3), torch.zeros(8))
 
-    def fit(z, y):
-        raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
 
-    with pytest.raises(torch.cuda.OutOfMemoryError, match="fit_features / fit_logits") as error:
-        detector._fit_placed(fit, CPU, torch.zeros(8, 3), torch.zeros(8))
+def _out_of_memory_when_moved():
+    detector = Streaming(None, Model().fc)
+    detector._components_to = _raise_out_of_memory
+    detector.fit_features(torch.zeros(8, 3), torch.zeros(8))
 
-    assert "CUDA out of memory." in str(error.value)
+
+@pytest.mark.parametrize(
+    "fail, expected",
+    [
+        (_out_of_memory_when_fitting, "call _raise_out_of_memory with CPU tensors"),
+        (_out_of_memory_when_moved, "moving the fitted state of Streaming to cpu"),
+    ],
+    ids=["fitting", "moving the fitted state"],
+)
+def test_out_of_memory_in_fit_gets_a_hint(fail, expected):
+    with pytest.raises(torch.cuda.OutOfMemoryError) as error:
+        fail()
+
+    message = str(error.value)
+    assert expected in message and "TorchNearestNeighbors(device='cpu')" in message
+    assert "info.html#devices" in message and "CUDA out of memory." in message
 
 
 # --- recognising device mismatches --------------------------------------------------------------
@@ -389,9 +490,10 @@ def test_device_mismatches_are_recognised(fail, accelerator):
     [
         lambda: nn.Linear(2, 2)(torch.zeros(1, 3)),
         lambda: nn.Conv2d(1, 1, 1)(torch.zeros(1, 1, 2, 2, dtype=torch.float64)),
+        lambda: nn.Conv2d(1, 1, 1, bias=False)(torch.zeros(1, 1, 2, 2, dtype=torch.float64)),
         lambda: torch.zeros(2) @ torch.zeros(3),
     ],
-    ids=["shape", "dtype", "matmul shape"],
+    ids=["shape", "dtype", "dtype, no bias", "matmul shape"],
 )
 def test_other_errors_are_not_taken_for_device_mismatches(fail):
     with pytest.raises(RuntimeError) as error:

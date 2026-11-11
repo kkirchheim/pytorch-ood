@@ -35,20 +35,6 @@ def _conv_parts():
 
 
 @requires(cuda=1)
-def test_fit_loader_puts_thresholds_on_the_device_of_the_model(accelerator):
-    backbone, head = _conv_parts()
-    detector = VRA(backbone=backbone.to(accelerator), head=head.to(accelerator))
-    x = torch.randn(20, 3, 8, 8)
-    loader = DataLoader(TensorDataset(x, torch.zeros(20, dtype=torch.long)), batch_size=4)
-
-    detector.fit(loader)
-
-    assert detector._lower_threshold.device == accelerator
-    assert detector._upper_threshold.device == accelerator
-    assert detector(x[:5]).device == accelerator  # the raw input is sent to the model
-
-
-@requires(cuda=1)
 def test_fit_cpu_maps_with_head_on_accelerator(accelerator):
     backbone, head = _conv_parts()
     head = head.to(accelerator)

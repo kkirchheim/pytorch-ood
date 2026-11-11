@@ -74,6 +74,8 @@ data samples (also called *unknown* data), whether available during training or 
 assigned target values less than zero (:math:`< 0`).
 
 
+.. _devices:
+
 Devices
 ========================
 A detector computes on one device: the device of the tensors it holds, such as weights you
@@ -83,17 +85,31 @@ passed or statistics it fitted, and of the ``head`` you gave it.
 - Raw inputs are sent to your model, so ``detector(x)`` and ``detector.fit(loader)`` work
   with inputs on the CPU and a model on the GPU.
 - ``fit(loader)`` creates the state of the detector where your model returns its output. If
-  the model is on the GPU, so is the fitted detector, without any further call.
+  the detector already holds tensors or a head on another device, it raises a
+  :class:`~pytorch_ood.api.DeviceMismatchError` instead of moving them; call
+  :meth:`detector.to(device) <pytorch_ood.api.Detector.to>` first.
 - Features or logits that you pass to ``predict_features``, ``fit_features`` and the like are
   not moved for you. If they are on another device than the detector, a
   :class:`~pytorch_ood.api.DeviceMismatchError` names both devices and how to fix it. Labels
   have to be on the device of the features.
 - :meth:`detector.to(device) <pytorch_ood.api.Detector.to>` moves the detector, together with
-  the model and head you gave it. Use it when you moved your model after building or fitting
-  the detector: tensors that a detector copied from your model, or fitted, do not follow the
-  model on their own.
+  the model and head you gave it, in place. Use it when you moved your model after building or
+  fitting the detector: tensors that a detector copied from your model, or fitted, do not
+  follow the model on their own. A lambda or plain function cannot be moved; a warning says so.
+- :meth:`Benchmark.evaluate <pytorch_ood.benchmark.Benchmark.evaluate>` and
+  :class:`~pytorch_ood.utils.GridSearch` leave detectors and models where they are, unless you
+  pass ``device``.
 
 A detector that holds no tensors and no head, such as
 :class:`~pytorch_ood.detector.MaxSoftmax`, has no device and scores what it gets where it is.
-A nearest-neighbor search (:class:`~pytorch_ood.detector.KNN`) keeps its reference set on its
-own device and accepts queries from any device.
+A nearest-neighbor search (:class:`~pytorch_ood.detector.KNN`,
+:class:`~pytorch_ood.detector.NNGuide`) keeps its reference set with the search: after fitting,
+a search without a device has it where the model is, and
+:meth:`detector.to(device) <pytorch_ood.api.Detector.to>` moves it. A search created with
+``TorchNearestNeighbors(device="cpu")`` keeps it on the CPU. Queries may be on any device.
+
+A detector is fitted on the device of its model. If the fit set does not fit in GPU memory,
+extract the features, fit on the CPU with ``fit_features``, and move the detector afterwards
+with :meth:`detector.to(device) <pytorch_ood.api.Detector.to>`; for
+:class:`~pytorch_ood.detector.KNN`, pin the search to the CPU with
+``search=TorchNearestNeighbors(device="cpu")``.

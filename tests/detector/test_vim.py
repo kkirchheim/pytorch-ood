@@ -2,7 +2,6 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector import Residual, ViM
 from tests.helpers import ClassificationModel, requires
 
@@ -43,19 +42,15 @@ def test_device_follows_the_tensors_given_to_the_constructor(accelerator: torch.
     assert detector(torch.randn(8, 10, device=accelerator)).device == accelerator
 
 
-@requires(cuda=1)
 @pytest.mark.parametrize("cls", [ViM, Residual])
-def test_state_is_on_the_device_of_the_weights(cls, accelerator):
-    w = torch.randn(3, 8, device=accelerator)
-    b = torch.randn(3, device=accelerator)
+def test_weights_are_copied(cls, seed: torch.Generator):
+    w = torch.randn(3, 8, generator=seed)
+    b = torch.randn(3, generator=seed)
+    expected = w.clone(), b.clone()
     detector = cls(None, d=2, w=w, b=b)
-    assert detector.device == accelerator and detector.u.device == accelerator
 
-    detector.fit_features(
-        torch.randn(50, 8, device=accelerator), torch.zeros(50, device=accelerator)
-    )
+    w.add_(1)
+    b.add_(1)
 
-    assert detector.residual_subspace.device == accelerator
-    assert detector.device == accelerator
-    with pytest.raises(DeviceMismatchError):
-        detector.predict_features(torch.randn(5, 8))
+    torch.testing.assert_close(detector.w, expected[0])
+    torch.testing.assert_close(detector.b, expected[1])

@@ -213,7 +213,6 @@ loader_in_train = DataLoader(
 )
 for name, detector in detectors.items():
     print(f"--> Fitting {name}")
-    detector.to(device)
     detector.fit(loader_in_train)
 
 # %%

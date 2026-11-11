@@ -2,6 +2,7 @@
 
 ..  autoclass:: pytorch_ood.detector.NNGuide
     :members:
+    :inherited-members:
 
 """
 
@@ -12,7 +13,6 @@ import torch.nn.functional as F
 from torch import Tensor
 from typing_extensions import Self
 
-from .. import _device
 from ..api import (
     DetectorInfo,
     FeaturesDetector,
@@ -45,9 +45,11 @@ class NNGuide(FeaturesDetector):
     The paper builds the bank from a random subset of the training data (e.g. 1% for ImageNet),
     which you can do by fitting on a subset.
 
-    The neighbors are found by ``search``, which keeps the bank on the device of ``head``, or
-    where the features are if the device of ``head`` cannot be read (e.g. a lambda). For a bank
-    too large for the GPU, pin the search to the CPU, as in the example.
+    The neighbors are found by ``search``. ``fit(loader)`` leaves an unpinned bank where the model
+    returns its output; a direct ``fit_features`` puts it on the device of ``head`` or, if that
+    cannot be read (e.g. a lambda), on the device inputs are sent to. A pinned search stays where
+    it is, which is how to keep a bank too large for the GPU on the CPU, as in the example.
+    Queries may be on any device.
 
     .. rubric:: Examples
 
@@ -132,7 +134,7 @@ class NNGuide(FeaturesDetector):
             return F.normalize(z_batch, dim=1) * energy[:, None]
 
         # the blocks go to where the head is; the bank is collected on the device of z
-        head_device = _device.head_device(self)  # None for a lambda: the blocks stay
+        head_device = self._head_device()
         self.search.fit(apply_in_batches(scaled, z.detach(), batch_size, head_device))
         self._is_fitted = True
 

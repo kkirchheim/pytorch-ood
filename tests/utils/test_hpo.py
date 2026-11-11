@@ -343,6 +343,11 @@ class TestGridSearchEdgeCases:
 # --- devices ------------------------------------------------------------------------------------
 
 
+def _model() -> ClassificationModel:
+    torch.manual_seed(0)
+    return ClassificationModel().eval()
+
+
 def _knn_search(model, **kwargs) -> GridSearch:
     g = torch.Generator().manual_seed(0)
     fit = TensorDataset(torch.randn(60, 10, generator=g), torch.arange(60) % 3)
@@ -359,43 +364,87 @@ def _knn_search(model, **kwargs) -> GridSearch:
     )
 
 
+def _assert_same_search(search: GridSearch, expected: GridSearch):
+    assert search.best_params_ == expected.best_params_
+    assert search.best_score_ == pytest.approx(expected.best_score_, abs=1e-5)
+
+
 @requires(cuda=1)
 def test_search_leaves_detector_and_model_on_their_device(accelerator):
-    model = ClassificationModel().eval().to(accelerator)
+    expected = _knn_search(_model())
+    expected.run()
+    model = _model().to(accelerator)
     search = _knn_search(model)
 
     search.run()
 
     assert next(model.parameters()).device == accelerator
     assert search.detector.search.reference.device == accelerator
-    assert math.isfinite(search.best_score_)
+    _assert_same_search(search, expected)
 
 
 @requires(cuda=1)
 def test_search_moves_detector_and_model_to_the_given_device(accelerator):
-    model = ClassificationModel().eval()
+    expected = _knn_search(_model())
+    expected.run()
+    model = _model()
     search = _knn_search(model, device=accelerator)
 
     search.run()
 
     assert next(model.parameters()).device == accelerator
     assert search.detector.search.reference.device == accelerator
+    _assert_same_search(search, expected)
 
 
 @requires(cuda=1)
 def test_search_fits_a_detector_with_state_on_the_device_of_its_model(accelerator):
     from pytorch_ood.detector import DICE
 
-    model = ClassificationModel().eval().to(accelerator)
+    def search(model) -> GridSearch:
+        g = torch.Generator().manual_seed(0)
+        fit = TensorDataset(torch.randn(60, 10, generator=g), torch.arange(60) % 3)
+        val = TensorDataset(
+            torch.cat([torch.randn(30, 10, generator=g), 4 + torch.randn(30, 10, generator=g)]),
+            torch.cat([torch.zeros(30, dtype=torch.long), -torch.ones(30, dtype=torch.long)]),
+        )
+        head = model.classifier
+        detector = DICE(model.features, head.weight, head.bias, p=0.5)
+        return GridSearch(detector, DataLoader(fit, batch_size=20), DataLoader(val, batch_size=20))
+
+    expected = search(_model())
+    expected.run()
+    on_device = search(_model().to(accelerator))
+
+    on_device.run()
+
+    assert on_device.detector.device == accelerator
+    _assert_same_search(on_device, expected)
+
+
+@requires(cuda=1)
+def test_search_scores_cached_outputs_on_the_given_device(accelerator, monkeypatch):
+    """Without a device of its own, a detector scores the cached outputs on ``device``, or, if
+    that is not given, where the model computed them."""
+    seen = []
+    predict_logits = GEN.predict_logits
+
+    def spy(self, logits):
+        seen.append(logits.device)
+        return predict_logits(self, logits)
+
+    monkeypatch.setattr(GEN, "predict_logits", spy)
     g = torch.Generator().manual_seed(0)
-    fit = TensorDataset(torch.randn(60, 10, generator=g), torch.arange(60) % 3)
-    val = TensorDataset(
-        torch.cat([torch.randn(30, 10, generator=g), 4 + torch.randn(30, 10, generator=g)]),
-        torch.cat([torch.zeros(30, dtype=torch.long), -torch.ones(30, dtype=torch.long)]),
-    )
-    head = model.classifier
-    detector = DICE(model.features, head.weight, head.bias, p=0.5)
+    x = torch.cat([torch.randn(20, 10, generator=g), 4 + torch.randn(20, 10, generator=g)])
+    y = torch.cat([torch.zeros(20, dtype=torch.long), -torch.ones(20, dtype=torch.long)])
+    val_loader = DataLoader(TensorDataset(x, y), batch_size=20)
+    space = {"gamma": [0.1, 0.5]}
 
-    GridSearch(detector, DataLoader(fit, batch_size=20), DataLoader(val, batch_size=20)).run()
+    GridSearch(
+        GEN(_model()), None, val_loader, hyperparameter_space=space, device=accelerator
+    ).run()
+    assert seen and set(seen) == {accelerator}
 
-    assert detector.device == accelerator
+    seen.clear()
+    GridSearch(GEN(_model().to(accelerator)), None, val_loader, hyperparameter_space=space).run()
+    assert seen and set(seen) == {torch.device("cpu")}

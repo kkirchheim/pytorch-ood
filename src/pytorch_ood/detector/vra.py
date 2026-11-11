@@ -24,7 +24,7 @@ from ..api import (
     RequiresFittingException,
     Task,
 )
-from ..utils.utils import _check_fraction, _id_batches
+from ..utils.utils import _check_fraction
 from .energy import EnergyBased
 
 log = logging.getLogger(__name__)
@@ -174,18 +174,7 @@ class VRA(FeatureMapsDetector):
         # thresholds computed by fit_feature_maps require the spatial (N, C, H, W)
         # shape to be preserved, since predict_feature_maps() clips un-flattened
         # feature maps of that same shape.
-        zs, ys = [], []
-        fit_device = None
-        with torch.no_grad():
-            for x, y in _id_batches(data_loader):
-                out = self._call_producer(x)
-                if fit_device is None:
-                    fit_device = out.device
-                zs.append(out.detach().cpu())
-                ys.append(y.cpu())
-
-        z = torch.cat(zs, dim=0)
-        y = torch.cat(ys, dim=0)
+        z, y, fit_device = self._extract(data_loader, flatten=False)
         self._fit_placed(self.fit_feature_maps, fit_device, z, y)
         return self
 

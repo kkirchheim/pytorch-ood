@@ -91,12 +91,11 @@ class fDBD(FeaturesDetector):
         ``denom_matrix[p, c] = ||w_p - w_c||_2``, with diagonal set to 1 to avoid division by zero.
         """
         w = self.head.weight.data  # (num_classes, feature_dim)
-        n_classes = w.shape[0]
         # w[i] - w[j] for all pairs via broadcasting
         diff = w.unsqueeze(1) - w.unsqueeze(0)  # (C, C, D)
         denom = diff.norm(dim=2)  # (C, C)
         # avoid division by zero on diagonal
-        denom[torch.arange(n_classes), torch.arange(n_classes)] = 1.0
+        denom.fill_diagonal_(1.0)
         return denom
 
     def fit_features(self, z: Tensor, y: Optional[Tensor] = None) -> Self:

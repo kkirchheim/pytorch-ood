@@ -88,14 +88,15 @@ class Residual(FeaturesDetector):
         :param encoder: feature encoder. Can be
             ``None`` when using ``fit_features(...)`` and ``predict_features(...)`` directly.
         :param d: dimensionality of the principal subspace
-        :param w: weights :math:`W` of the last layer of the network, of shape :math:`C \\times D`
-        :param b: biases :math:`b` of the last layer of the network, of shape :math:`C`
+        :param w: weights :math:`W` of the last layer of the network, of shape :math:`C \\times D`; a copy is stored
+        :param b: biases :math:`b` of the last layer of the network, of shape :math:`C`; a copy is stored
         """
         super(Residual, self).__init__()
         self.encoder = encoder
         self.d = d
-        w = w.detach().float()
-        b = b.detach().float()
+        # copies, so that later changes of the head do not alter the detector
+        w = w.detach().clone().float()
+        b = b.detach().clone().float()
         self.w = w  # (C, D)
         self.b = b  # (C,)
         dtype = _linalg_dtype(w.device)

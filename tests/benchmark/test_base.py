@@ -410,6 +410,23 @@ def _toy_detectors(model):
     return [MaxSoftmax(model), Mahalanobis(model).fit(fit_loader)]
 
 
+def _cpu_results(**kwargs):
+    return ToyBenchmark().evaluate(
+        _toy_detectors(CountingLinear()), loader_kwargs={"batch_size": 2}, **kwargs
+    )
+
+
+def _assert_same_results(results, expected):
+    assert len(results) == len(expected)
+    for result, reference in zip(results, expected):
+        assert result.keys() == reference.keys()
+        for key, value in reference.items():
+            if isinstance(value, float):
+                assert result[key] == pytest.approx(value, abs=1e-5), key
+            else:
+                assert result[key] == value, key
+
+
 @requires(cuda=1)
 @pytest.mark.parametrize("cache", [False, True], ids=["raw", "cached"])
 def test_evaluate_leaves_detector_and_model_on_their_device(cache, accelerator):
@@ -420,7 +437,7 @@ def test_evaluate_leaves_detector_and_model_on_their_device(cache, accelerator):
 
     assert next(model.parameters()).device == accelerator
     assert detectors[1].device == accelerator
-    assert all(0.0 <= r["AUROC"] <= 1.0 for r in results)
+    _assert_same_results(results, _cpu_results(cache=cache))
 
 
 @requires(cuda=1)
@@ -434,7 +451,21 @@ def test_evaluate_moves_detector_and_model_to_the_given_device(accelerator):
 
     assert next(model.parameters()).device == accelerator
     assert detectors[1].device == accelerator
-    assert all(0.0 <= r["AUROC"] <= 1.0 for r in results)
+    _assert_same_results(results, _cpu_results(cache=True))
+
+
+@requires(cuda=1)
+def test_disk_cache_of_a_model_on_the_accelerator(accelerator, tmp_path):
+    on_disk = {"cache_dir": str(tmp_path), "cache_key": "toy"}
+    expected = _cpu_results()
+
+    for _ in range(2):  # the second run reads what the first one wrote
+        model = CountingLinear().to(accelerator)
+        results = ToyBenchmark().evaluate(
+            _toy_detectors(model), loader_kwargs={"batch_size": 2}, **on_disk
+        )
+        _assert_same_results(results, expected)
+        assert next(model.parameters()).device == accelerator
 
 
 @requires(cuda=1)

@@ -15,7 +15,6 @@ from torch import Tensor
 from torch.utils.data import DataLoader
 from typing_extensions import Self
 
-from .. import _device
 from ..api import (
     DetectorInfo,
     FeaturesDetector,
@@ -25,7 +24,7 @@ from ..api import (
     RequiresFittingException,
     Task,
 )
-from ..utils.utils import _fit_gaussian, _squared_mahalanobis
+from ..utils.utils import _fit_gaussian, _Gaussian, _squared_mahalanobis
 
 log = logging.getLogger(__name__)
 
@@ -103,12 +102,14 @@ class Mahalanobis(FeaturesDetector):
         :return: the fitted detector
         :raises ValueError: if the regularized covariance is not positive definite (e.g. ``eps=0``)
         """
-        gaussian = self._fit_class_gaussian(z, y)
-        self.mu, self.cov, self.precision = gaussian.mu, gaussian.cov, gaussian.precision
-        self._whitening, self._whitened_mu = gaussian.whitening, gaussian.whitened_mu
+        self._assign_class_gaussian(self._fit_class_gaussian(z, y))
         return self
 
-    def _fit_class_gaussian(self, z: Tensor, y: Tensor):
+    def _assign_class_gaussian(self, gaussian: _Gaussian) -> None:
+        self.mu, self.cov, self.precision = gaussian.mu, gaussian.cov, gaussian.precision
+        self._whitening, self._whitened_mu = gaussian.whitening, gaussian.whitened_mu
+
+    def _fit_class_gaussian(self, z: Tensor, y: Tensor) -> _Gaussian:
         """The class Gaussians of ``z``, without touching the state of the detector."""
         log.debug("Calculating mahalanobis parameters.")
         classes = y.unique()
@@ -257,10 +258,7 @@ class MahalanobisODIN(GradientDetector):
             raise ModelNotSetException
         if not self._base._is_fitted():
             raise RequiresFittingException
-        # the perturbed input is scored by the base detector, which sends it to the encoder again
-        encoder_device, _ = _device.producer_device(self._base)
-        if encoder_device is not None:
-            x = x.to(encoder_device)
+        # the base detector sends the perturbed input to the encoder again
         x = self._odin_preprocess(x)
         return self._base.predict(x)
 

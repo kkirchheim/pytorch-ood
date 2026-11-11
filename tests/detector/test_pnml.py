@@ -1,9 +1,8 @@
 import pytest
 import torch
 
-from pytorch_ood.api import DeviceMismatchError, ModelNotSetException
+from pytorch_ood.api import ModelNotSetException
 from pytorch_ood.detector import PNML
-from tests.helpers import requires
 
 
 def test_no_head():
@@ -52,21 +51,3 @@ def test_predict_does_not_change_the_detector():
     detector.predict_features(z)
     assert vars(detector).keys() == before.keys()
     assert all(vars(detector)[k] is v for k, v in before.items())
-
-
-@requires(cuda=1)
-def test_head_on_accelerator_is_not_moved(accelerator):
-    torch.manual_seed(0)
-    head = torch.nn.Linear(6, 3).to(accelerator)
-    z = torch.randn(30, 6, device=accelerator)
-    detector = PNML(encoder=None, head=head)
-
-    with pytest.raises(DeviceMismatchError):
-        detector.fit_features(z.cpu(), torch.zeros(30).long())
-
-    detector.fit_features(z, torch.zeros(30, device=accelerator).long())
-    assert detector.device == accelerator
-    with pytest.raises(DeviceMismatchError):
-        detector.predict_features(z.cpu())
-    assert detector.predict_features(z).device == accelerator
-    assert next(head.parameters()).device == accelerator

@@ -3,6 +3,8 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from pytorch_ood.detector import KNN
+from pytorch_ood.utils import TorchNearestNeighbors
+from tests.helpers import requires
 
 
 def _kth_distance(z_train, z_test, k, normalize=True):
@@ -44,12 +46,21 @@ def test_zero_vectors_give_finite_scores():
     assert torch.isfinite(detector.predict_features(z_test)).all()
 
 
-def test_fit_features_keeps_unpinned_reference_where_the_features_are():
-    """KNN has no device of its own: the encoder's device does not decide where the set goes."""
-    detector = KNN(torch.nn.Linear(4, 4).to("meta"), k=3)
+@requires(cuda=1)
+@pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned-to-cpu"])
+def test_fit_features_puts_the_reference_set_where_the_inputs_are_scored(
+    pinned, accelerator: torch.device
+):
+    """Features of any device: the set goes to the device raw inputs are sent to, unless the search
+    is pinned."""
+    encoder = torch.nn.Linear(4, 4).to(accelerator)
+    search = TorchNearestNeighbors(device="cpu") if pinned else TorchNearestNeighbors()
+    detector = KNN(encoder, k=3, search=search)
+
     detector.fit_features(torch.randn(20, 4), torch.zeros(20, dtype=torch.long))
-    assert detector.device is None
-    assert detector.search.reference.device.type == "cpu"
+
+    expected = torch.device("cpu") if pinned else accelerator
+    assert detector.search.reference.device == expected
 
 
 def test_sequential_encoder():

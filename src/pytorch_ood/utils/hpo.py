@@ -8,12 +8,13 @@
 import logging
 import math
 from itertools import product
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional
 
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 
+from .._device import Device
 from ..api import Detector, FeaturesDetector, GradientDetector, LogitsDetector
 from .utils import TensorBuffer
 
@@ -66,7 +67,7 @@ class GridSearch:
     .. code-block:: python
 
         detector = ASH(backbone=..., head=...)  # ASH does not require fitting
-        search = GridSearch(detector, fit_loader=None, val_loader=val_loader, device="cuda:0")
+        search = GridSearch(detector, fit_loader=None, val_loader=val_loader)
         best = search.run()             # also leaves `detector` set to the best params
         print(best, search.best_score_)
 
@@ -98,7 +99,7 @@ class GridSearch:
         metric=None,
         metric_name: str = "AUROC",
         higher_is_better: bool = True,
-        device: Optional[Union[str, torch.device]] = None,
+        device: Optional[Device] = None,
     ):
         self.detector = detector
         self.fit_loader = fit_loader
@@ -179,19 +180,30 @@ class GridSearch:
             and getattr(self.detector, "model", None) is not None
         )
 
-        # the model outputs are kept on the CPU; each candidate is fitted on the device the
+        # the model outputs are extracted to the CPU; each candidate is fitted on the device the
         # model returns them on, like fit(loader)
         z_train = y_train = z_val = y_val = fit_device = None
         if cached_features or cached_logits:
             if self.detector.requires_fit:
                 z_train, y_train, fit_device = self.detector._extract(self.fit_loader)
+                if not self.detector._fit_accepts_any_device:
+                    # placed once: _fit_placed then finds them on the fit device for every
+                    # candidate. Flagged classes take the CPU set.
+                    z_train = self.detector._place(z_train, fit_device)
+                    y_train = self.detector._place(y_train, fit_device)
             z_val, y_val = _extract_all(self.val_loader, self.detector)
 
         self.results_ = []
+        z_val_placed = None
         for params in self._candidates():
             self.detector.set_hyperparameters(**params)
             self._fit(cached_features, cached_logits, z_train, y_train, fit_device)
-            score = self._predict_score(cached_features, cached_logits, z_val, y_val)
+            if z_val is not None and z_val_placed is None:
+                # placed after the first fit, which may give the detector its device; candidates
+                # differ in hyperparameters only, so later fits create their state there too
+                target = self.detector._scoring_device(self.device)
+                z_val_placed = z_val if target is None else z_val.to(target)
+            score = self._predict_score(cached_features, cached_logits, z_val_placed, y_val)
             self.results_.append({"params": params, "score": score})
 
             # never select a non-finite score (e.g. NaN from a degenerate candidate)
@@ -228,22 +240,13 @@ class GridSearch:
         else:
             detector.fit(self.fit_loader)
 
-    def _on_target(self, cached: Tensor) -> Tensor:
-        """
-        A cached representation where the detector scores it: on the device of the detector,
-        else on ``device``, else where it is.
-        """
-        target = self.detector.device or self.device
-        return cached if target is None else cached.to(target)
-
     def _predict_score(self, cached_features, cached_logits, z_val, y_val) -> float:
+        """:param z_val: the cached validation set, on the device the detector scores it on"""
         if cached_features:
-            return self._score_or_nan(
-                self.detector.predict_features(self._on_target(z_val)), y_val
-            )
+            return self._score_or_nan(self.detector.predict_features(z_val), y_val)
 
         if cached_logits:
-            return self._score_or_nan(self.detector.predict_logits(self._on_target(z_val)), y_val)
+            return self._score_or_nan(self.detector.predict_logits(z_val), y_val)
 
         # Fallback: no caching possible, run the full pipeline per candidate.
         self.metric.reset()

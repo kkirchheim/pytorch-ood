@@ -118,7 +118,7 @@ results = []
 with torch.no_grad():
     for name, detector in detectors.items():
         print(f"Evaluating {name}")
-        res = benchmark.evaluate(detector, loader_kwargs=loader_kwargs, device=device)
+        res = benchmark.evaluate(detector, loader_kwargs=loader_kwargs)
         for r in res:
             r.update({"Detector": name})
         results += res

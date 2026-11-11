@@ -41,11 +41,12 @@ class KNN(FeaturesDetector):
     The neighbors are found by ``search``, by default an exact search with
     :class:`TorchNearestNeighbors <pytorch_ood.utils.TorchNearestNeighbors>`. That search keeps
     the features of the :math:`N` fitted samples in memory (:math:`N \\times D` values):
-    :meth:`fit` places them on the device of the encoder's output, :meth:`fit_features` keeps
-    them where the given features are, and :meth:`to` moves them. Queries may be on any device;
-    the scores are returned on the device of the queries. For a fitted set too large for the
-    GPU, pin the search to the CPU with ``search=TorchNearestNeighbors(device="cpu")``; it then
-    runs on the CPU.
+    :meth:`fit` leaves an unpinned reference set where the encoder returns its output. A direct
+    :meth:`fit_features` on a detector whose encoder is on the GPU also puts an unpinned set
+    there (on the device inputs are sent to), and :meth:`to` moves it. A pinned search stays where
+    it is: for a fitted set too large for the GPU, pin it to the CPU with
+    ``search=TorchNearestNeighbors(device="cpu")``. Queries may be on any device; the scores are
+    returned on the device of the queries.
 
     The original paper found that using contrastive pre-training could increase the performance.
 
@@ -144,7 +145,8 @@ class KNN(FeaturesDetector):
     def fit_features(self, z: Tensor, labels: Tensor) -> Self:
         """
         Fits the nearest-neighbor search. Ignores OOD inputs. The features may be on any device;
-        an unpinned search keeps them there.
+        an unpinned search stores them on the device inputs are sent to if the encoder has one,
+        else where they are.
 
         :param z: features of shape :math:`N \\times D`
         :param labels: labels for features, shape :math:`N`

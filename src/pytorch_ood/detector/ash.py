@@ -111,6 +111,8 @@ class ASH(FeatureMapsDetector):
         tasks={Task.CLASSIFICATION},
     )
 
+    _head_names = ("head",)
+
     variants = {
         "ash-s": ash_s,
         "ash-p": ash_p,
@@ -122,8 +124,6 @@ class ASH(FeatureMapsDetector):
     hyperparameter_space = {
         "percentile": [0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95],
     }
-
-    _head_names = ("head",)
 
     def __init__(
         self,

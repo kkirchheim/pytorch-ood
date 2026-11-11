@@ -88,8 +88,7 @@ class RMD(Mahalanobis):
             z, background_y, n_classes=1, eps=self.eps, use_pinv=self.use_pinv
         )
         # assigned together, so that a failing fit leaves no half-new state
-        self.mu, self.cov, self.precision = gaussian.mu, gaussian.cov, gaussian.precision
-        self._whitening, self._whitened_mu = gaussian.whitening, gaussian.whitened_mu
+        self._assign_class_gaussian(gaussian)
         self.background_mu = background.mu[0]
         self.background_cov = background.cov
         self.background_precision = background.precision
