@@ -357,17 +357,54 @@ class Detector(ABC):
         """
         return _device.call_producer(self, x, call=call)
 
-    def _check_device(self, *arguments: Tuple[str, object], produced: bool = False) -> None:
+    def _check_device(
+        self,
+        *arguments: Tuple[str, object],
+        labels: Optional[Tuple[str, object]] = None,
+        produced: bool = False,
+    ) -> None:
         """
         Raise :class:`DeviceMismatchError` unless the tensors in ``arguments``, pairs
-        ``(name, value)``, are on the detector's device. For ``predict`` methods that score
-        without calling a ``predict_<kind>`` method.
+        ``(name, value)``, are on the detector's device, and ``labels`` on theirs. For methods
+        that no wrapper checks: ``fit_structured``, and ``predict`` methods that score without
+        calling a ``predict_<kind>`` method.
 
+        :param labels: pair ``(name, value)`` of the labels, if any
         :param produced: whether the arguments are the output of the producer
         """
         _device.check_device(
-            self, list(arguments), produced_by=self._producer_name if produced else None
+            self,
+            list(arguments),
+            labels=labels,
+            produced_by=self._producer_name if produced else None,
         )
+
+    def _check_fit_device(self, output) -> torch.device:
+        """
+        The *fit device*: the device of ``output``, what the producer returned for the first
+        batch of a fit loader (a tensor, or a list or tuple of tensors).
+
+        :raises DeviceMismatchError: if the detector has a device and it is not the fit device,
+            unless the class sets ``_fit_accepts_any_device``. ``fit`` does not move existing
+            state.
+        """
+        fit_device = _device.first_tensor(output).device
+        if not self._fit_accepts_any_device:
+            _device.check_fit_device(self, fit_device)
+        return fit_device
+
+    def _head_device(self) -> Optional[torch.device]:
+        """
+        Where a representation has to be for the heads: the device of the heads, else the
+        device raw inputs are sent to, else ``None``. For fits that take their data on any
+        device and feed it to a head in blocks.
+        """
+        return _device.head_device(self) or _device.producer_device(self)[0]
+
+    @staticmethod
+    def _place(value, device: Union[str, torch.device]):
+        """``value`` (a tensor, or a list or tuple of tensors, also nested) on ``device``."""
+        return _device.place(value, device)
 
     def _components_to(self, device: torch.device) -> None:
         """
@@ -381,14 +418,16 @@ class Detector(ABC):
             _device.move_own_state(self, device)
             self._components_to(device)
 
-    def _extract(self, data_loader: DataLoader, call: Optional[Callable] = None):
+    def _extract(
+        self, data_loader: DataLoader, call: Optional[Callable] = None, flatten: bool = True
+    ):
         """
-        The outputs of the producer for the ID samples of ``data_loader``, collected on the CPU
-        and flattened per sample, their labels, and the *fit device*: the device the producer
-        returns its output on.
+        The outputs of the producer for the ID samples of ``data_loader``, collected on the
+        CPU, their labels, and the *fit device* (see :meth:`_check_fit_device`).
 
-        :raises DeviceMismatchError: if the detector has a device and it is not the fit device,
-            unless the class sets ``_fit_accepts_any_device``
+        :param call: what to call with the inputs, if not the producer itself
+        :param flatten: flatten the outputs per sample
+        :raises DeviceMismatchError: see :meth:`_check_fit_device`
         """
         from .utils.utils import _id_batches
 
@@ -397,10 +436,8 @@ class Detector(ABC):
             for x, y in _id_batches(data_loader):
                 z = self._call_producer(x, call=call)
                 if fit_device is None:
-                    fit_device = _device.first_tensor(z).device
-                    if not self._fit_accepts_any_device:
-                        _device.check_fit_device(self, fit_device)
-                zs.append(z.reshape(len(z), -1).cpu())
+                    fit_device = self._check_fit_device(z)
+                zs.append((z.reshape(len(z), -1) if flatten else z).cpu())
                 ys.append(y.cpu())
         return torch.cat(zs), torch.cat(ys), fit_device
 
