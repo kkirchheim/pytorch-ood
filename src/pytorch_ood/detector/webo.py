@@ -56,12 +56,12 @@ class WeightedEBO(LogitsDetector):
             ``None`` when using ``predict_logits(...)`` directly.
         :param weights: tensor of shape :math:`C` or :math:`1 \\times C`, where :math:`C` is the number of classes
             (e.g. ``Linear(C, 1).weight``), on the device of the logits. Negative entries are
-            clipped to 0.
+            clipped to 0. A copy is stored.
         """
         super(WeightedEBO, self).__init__()
 
         self.model = model
-        self.weights = weights
+        self.weights = weights.detach().clone()
 
     def predict_logits(self, logits: Tensor) -> Tensor:
         """

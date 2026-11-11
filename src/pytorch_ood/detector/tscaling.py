@@ -61,7 +61,7 @@ class TemperatureScaling(MaxSoftmax):
             ``fit_logits(...)`` and ``predict_logits(...)`` directly.
         """
         super(TemperatureScaling, self).__init__(model=model)
-        self.t = 1.0  # a Parameter on the device of the logits after fit
+        self.t = 1.0
         self._is_fitted = False
 
     def predict(self, x: Tensor) -> Tensor:
@@ -108,7 +108,7 @@ class TemperatureScaling(MaxSoftmax):
             return loss
 
         optimizer.step(closure)
-        self.t = torch.nn.Parameter(log_t.detach().exp(), requires_grad=False)
-        log.info(f"Optimal temperature: {self.t.item():.3f}")
+        self.t = log_t.exp().item()
+        log.info(f"Optimal temperature: {self.t:.3f}")
         self._is_fitted = True
         return self

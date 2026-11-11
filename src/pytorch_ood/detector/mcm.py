@@ -72,13 +72,13 @@ class MCM(FeaturesDetector):
             ``None`` when using ``predict_features(...)`` directly.
         :param text_embeddings: pre-computed class text embeddings, shape :math:`C \\times D`.
             Should be L2-normalized; if not, normalization is applied internally. They have to be
-            on the device of the image features.
+            on the device of the image features. A copy is stored.
         :param temperature: temperature :math:`\\tau`; the cosine similarities are divided by
             it before the softmax
         """
         super().__init__()
         self.encoder = encoder
-        self.text_embeddings = text_embeddings
+        self.text_embeddings = text_embeddings.detach().clone()
         self.temperature = temperature
 
     def predict_features(self, z: Tensor) -> Tensor:

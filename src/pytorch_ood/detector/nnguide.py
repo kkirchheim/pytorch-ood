@@ -160,7 +160,7 @@ class NNGuide(FeaturesDetector):
             return F.normalize(z_batch, dim=1) * energy[:, None]
 
         # the blocks go to where the head is; the bank is collected on the device of z
-        head_device = self._head_device()
+        head_device = self._fit_target()
         self.search.fit(apply_in_batches(scaled, z.detach(), batch_size, head_device))
         self._is_fitted = True
 

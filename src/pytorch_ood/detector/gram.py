@@ -248,8 +248,8 @@ class Gram(StructuredDetector):
             norms.append(expected)
 
         # reduced on the CPU; the results go to the device the detector computes on
-        self.feature_min = self._place(feature_min, fit_device)
-        self.feature_max = self._place(feature_max, fit_device)
+        self.feature_min = [[t.to(fit_device) for t in poles] for poles in feature_min]
+        self.feature_max = [[t.to(fit_device) for t in poles] for poles in feature_max]
         self.layer_norm = torch.stack(norms).to(fit_device)
         return self
 

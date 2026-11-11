@@ -536,3 +536,15 @@ def test_fit_that_no_wrapper_checks_puts_its_state_on_the_target(accelerator):
 
     assert detector.mu.device == accelerator
     assert detector.device == accelerator
+
+
+@requires(cuda=1)
+def test_mismatch_with_a_head_that_cannot_be_checked_is_explained(accelerator):
+    model = Model().to(accelerator)
+    detector = WithHead(None, lambda z: model.fc(z))
+
+    with pytest.raises(DeviceMismatchError, match="`head`, whose device cannot be read") as error:
+        detector.predict_features(torch.randn(2, 3))
+
+    assert "z on cpu" in str(error.value)
+    assert detector.predict_features(torch.randn(2, 3, device=accelerator)).device == accelerator

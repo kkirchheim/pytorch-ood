@@ -233,8 +233,17 @@ def _wrap_predict_method(cls: type, name: str) -> None:
         if not _device.on_one_device(self, (*args, *kwargs.values())):
             bound = signature.bind(self, *args, **kwargs)
             _device.check_device(self, list(_named_arguments(signature, bound)))
-        with torch.no_grad():
-            return method(self, *args, **kwargs)
+        try:
+            with torch.no_grad():
+                return method(self, *args, **kwargs)
+        except RuntimeError as error:
+            bound = signature.bind(self, *args, **kwargs)
+            explained = _device.explain_head_error(
+                self, error, list(_named_arguments(signature, bound))
+            )
+            if explained is None:
+                raise
+            raise explained from error
 
     setattr(cls, name, wrapped)
 
@@ -286,7 +295,15 @@ def _wrap_fit_method(cls: type, name: str) -> None:
             bound.arguments[representation], bound.arguments[labels] = _id_rows_for_fit(
                 bound.arguments[representation], y
             )
-        result = method(*bound.args, **bound.kwargs)
+        try:
+            result = method(*bound.args, **bound.kwargs)
+        except RuntimeError as error:
+            explained = _device.explain_head_error(
+                self, error, [(representation, bound.arguments[representation])]
+            )
+            if explained is None:
+                raise
+            raise explained from error
         if flagged:
             self._move_fitted(target, name, (bound.arguments[representation],))
         return result
@@ -338,6 +355,9 @@ class Detector(ABC):
     #: ``fit_<kind>(...)`` ignore them with a warning, and raise :class:`ValueError` if no ID
     #: sample is left.
     _fit_uses_ood: ClassVar[bool] = False
+
+    #: Marks detectors for the device module, which cannot import this class.
+    _is_detector: ClassVar[bool] = True
 
     #: Whether ``fit_<kind>`` takes its data on any device, because it streams it or computes
     #: in NumPy and the whole set must not be placed on the GPU. ``fit(loader)`` then hands
@@ -398,12 +418,11 @@ class Detector(ABC):
             _device.check_fit_device(self, fit_device)
         return fit_device
 
-    def _head_device(self) -> Optional[torch.device]:
+    def _fit_target(self) -> Optional[torch.device]:
         """
-        Where a representation has to be for the heads: the device of the heads, else the
-        device raw inputs are sent to, else ``None``. For fits that take their data on any
-        device and feed it to a head in blocks; their results are moved there afterwards (see
-        ``_device.fit_target``).
+        Where a fit that takes its data on any device puts its results: the device of the
+        heads, else the device raw inputs are sent to, else ``None``. Such a fit sends the
+        blocks it feeds to a head there.
         """
         return _device.fit_target(self)
 
@@ -425,30 +444,23 @@ class Detector(ABC):
         # nothing to compute with on a device: scored where the representations are
         return None
 
-    @staticmethod
-    def _place(value, device: _device.Device):
-        """``value`` (a tensor, or a list or tuple of tensors, also nested) on ``device``."""
-        return _device.place(value, device)
-
     def _components_to(self, device: torch.device) -> None:
         """
         Forward ``device`` to components that place their own data, such as a nearest-neighbor
-        search. Called by :meth:`to` and :meth:`_settle`. Does nothing by default.
+        search. Called by :meth:`to` and after a fit that takes its data on any device. Does
+        nothing by default.
         """
-
-    def _settle(self, device: Optional[torch.device]) -> None:
-        """Move the detector's own state and its components to ``device``, if it is given."""
-        if device is not None:
-            _device.move_own_state(self, device)
-            self._components_to(device)
 
     def _move_fitted(self, device: Optional[torch.device], method: str, the_set) -> None:
         """
-        :meth:`_settle` after a fit that takes its data on any device; an out-of-memory error
-        is raised with a hint.
+        Move the detector's own state and its components to ``device``, if it is given, after
+        a fit that takes its data on any device. An out-of-memory error is raised with a hint.
         """
+        if device is None:
+            return
         try:
-            self._settle(device)
+            _device.move_own_state(self, device)
+            self._components_to(device)
         except torch.cuda.OutOfMemoryError as error:
             raise _device.explain_out_of_memory(
                 self, device, the_set, error, method, moving=True

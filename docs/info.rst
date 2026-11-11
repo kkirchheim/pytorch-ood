@@ -97,7 +97,9 @@ passed or statistics it fitted, and of the ``head`` you gave it.
 - Features or logits that you pass to ``predict_features``, ``fit_features`` and the like are
   not moved for you. If they are on another device than the detector, a
   :class:`~pytorch_ood.api.DeviceMismatchError` names both devices and how to fix it. Labels
-  have to be on the device of the features. The same error is raised by ``detector(x)`` when
+  have to be on the device of the features. A head that is a lambda or plain function cannot
+  be checked beforehand; the error is then raised when its call fails. The same error is
+  raised by ``detector(x)`` when
   you moved the model after fitting. Four detectors take the data for ``fit_features`` or
   ``fit_feature_maps`` on any device, because they would otherwise need the whole set on the
   GPU, and place what they fitted where their head or model is:

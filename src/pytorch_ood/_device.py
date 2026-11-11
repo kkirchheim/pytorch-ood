@@ -100,13 +100,9 @@ def _declared(detector: "Detector") -> Tuple[Optional[str], Tuple[str, ...]]:
     return getattr(cls, "_producer_name", None), tuple(getattr(cls, "_head_names", ()))
 
 
-@functools.lru_cache(maxsize=None)
-def _detector_class() -> type:
-    # api imports this module, so the import cannot be at module level; resolved once, because
-    # it runs for every attribute of a detector in every wrapped call
-    from .api import Detector
-
-    return Detector
+def _is_detector(value) -> bool:
+    # api imports this module, so the class cannot be imported here; it marks itself
+    return getattr(type(value), "_is_detector", False)
 
 
 _SCALARS = (bool, int, float, str)
@@ -137,7 +133,7 @@ def _visit_state(value, path: Optional[str], add: _Add) -> None:
     elif isinstance(value, dict):
         for key, inner in value.items():
             _visit_state(inner, _join(path, f"[{key!r}]"), add)
-    elif isinstance(value, _detector_class()):
+    elif _is_detector(value):
         _visit(value, _join(path, "."), add)
 
 
@@ -391,6 +387,36 @@ def call_producer(
         raise DeviceMismatchError(f"{message}\nOriginal error: {error}") from error
 
 
+def explain_head_error(
+    detector: "Detector", error: BaseException, arguments: Sequence[Tuple[str, object]]
+) -> Optional[DeviceMismatchError]:
+    """
+    The explanation for ``error`` if it is a device mismatch and the detector has a head whose
+    device cannot be read (a lambda or plain function), so that it could not be checked
+    beforehand. ``None`` otherwise.
+
+    :param arguments: pairs ``(name, value)`` passed to the method that raised
+    """
+    if not _is_device_error(error):
+        return None
+    heads = [
+        name
+        for name in _declared(detector)[1]
+        if getattr(detector, name, None) is not None
+        and _callable_device(getattr(detector, name)) is None
+    ]
+    if not heads:
+        return None
+    where = ", ".join(f"{name} on {t.device}" for n, v in arguments for name, t in _tensors(v, n))
+    names = ", ".join(f"`{name}`" for name in heads)
+    return DeviceMismatchError(
+        f"A device mismatch occurred while {type(detector).__name__} computed with {names}, "
+        f"whose device cannot be read (a lambda or plain function), so the arguments could not "
+        f"be checked: {where}. Pass them on the device {names} computes on.\n"
+        f"Original error: {error}"
+    )
+
+
 def first_tensor(output) -> Tensor:
     """The first tensor of what a producer returned (a tensor, or a list or tuple of them)."""
     if isinstance(output, Tensor):
@@ -459,7 +485,7 @@ def _move_state(value, device: torch.device):
         return value.to(device)
     if isinstance(value, _SCALARS):
         return value
-    if isinstance(value, Module) or isinstance(value, _detector_class()):
+    if isinstance(value, Module) or _is_detector(value):
         return value.to(device)
     if isinstance(value, list):
         value[:] = [_move_state(inner, device) for inner in value]
