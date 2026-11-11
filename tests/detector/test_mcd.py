@@ -3,7 +3,7 @@ import torch
 from torch import nn
 
 from pytorch_ood.detector import MCD
-from tests.helpers import ClassificationModel
+from tests.helpers import ClassificationModel, requires
 
 
 def test_mean_eq_mean():
@@ -46,3 +46,14 @@ def test_eval_mode_restored_on_error(run, training):
     with pytest.raises(RuntimeError, match="forward failed"):
         run(model, torch.randn(2, 10), samples=3)
     assert model.training == training
+
+
+@requires(cuda=1)
+def test_cpu_input_is_sent_to_the_model(accelerator):
+    model = ClassificationModel().to(accelerator)
+    mcd = MCD(model, mode="mean", samples=3)
+
+    scores = mcd.predict(torch.randn(8, 10))
+
+    assert scores.device == accelerator
+    assert next(model.parameters()).device == accelerator

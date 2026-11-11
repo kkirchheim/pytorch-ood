@@ -81,6 +81,6 @@ class WeightedEBO(LogitsDetector):
         if logits.ndim not in (2, 4):
             raise ValueError(f"Unsupported input shape: {logits.shape}")
 
-        weights = weights.to(logits.device).relu().reshape(1, -1, *[1] * (logits.ndim - 2))
+        weights = weights.relu().reshape(1, -1, *[1] * (logits.ndim - 2))
         # in log space, since exp overflows float32 for logits above 88
         return -torch.logsumexp(logits + weights.log(), dim=1)

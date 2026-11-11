@@ -1,8 +1,9 @@
 import pytest
 import torch
 
-from pytorch_ood.api import ModelNotSetException
+from pytorch_ood.api import DeviceMismatchError, ModelNotSetException
 from pytorch_ood.detector import PNML
+from tests.helpers import requires
 
 
 def test_no_head():
@@ -39,3 +40,33 @@ def test_ill_conditioned_features_match_float64_reference():
     expected = torch.log(terms.sum(dim=1)) / torch.log(torch.tensor(float(c), dtype=torch.float64))
 
     torch.testing.assert_close(scores.double(), expected, rtol=1e-4, atol=1e-5)
+
+
+def test_predict_does_not_change_the_detector():
+    torch.manual_seed(0)
+    z = torch.randn(30, 6)
+    detector = PNML(encoder=None, head=torch.nn.Linear(6, 3)).fit_features(
+        z, torch.zeros(30).long()
+    )
+    before = {k: v for k, v in vars(detector).items()}
+    detector.predict_features(z)
+    assert vars(detector).keys() == before.keys()
+    assert all(vars(detector)[k] is v for k, v in before.items())
+
+
+@requires(cuda=1)
+def test_head_on_accelerator_is_not_moved(accelerator):
+    torch.manual_seed(0)
+    head = torch.nn.Linear(6, 3).to(accelerator)
+    z = torch.randn(30, 6, device=accelerator)
+    detector = PNML(encoder=None, head=head)
+
+    with pytest.raises(DeviceMismatchError):
+        detector.fit_features(z.cpu(), torch.zeros(30).long())
+
+    detector.fit_features(z, torch.zeros(30, device=accelerator).long())
+    assert detector.device == accelerator
+    with pytest.raises(DeviceMismatchError):
+        detector.predict_features(z.cpu())
+    assert detector.predict_features(z).device == accelerator
+    assert next(head.parameters()).device == accelerator

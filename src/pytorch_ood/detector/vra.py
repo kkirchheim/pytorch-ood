@@ -69,6 +69,9 @@ class VRA(FeatureMapsDetector):
     )
 
     requires_fit = True
+    _head_names = ("head",)
+    #: the fit set stays on the CPU: the quantiles are computed with NumPy
+    _fit_accepts_any_device = True
 
     #: grid explored by :class:`pytorch_ood.utils.GridSearch`, with fractions in :math:`[0, 1]`
     # This matches the sweep used by the OpenOOD reference implementation
@@ -134,21 +137,21 @@ class VRA(FeatureMapsDetector):
         :return: self
         :raise ValueError: if there are no ID samples
         """
-        z = z.detach().cpu().numpy()
+        # the set may be large, so it is not moved: the thresholds are created on its device
+        # and the library moves them to the device of the head afterwards
+        z_np = z.detach().cpu().numpy()
 
-        self._lower_threshold = torch.from_numpy(
-            np.quantile(z, self.lower_percentile, axis=0).astype(np.float32)
+        lower = torch.as_tensor(
+            np.quantile(z_np, self.lower_percentile, axis=0), device=z.device, dtype=torch.float32
         )
-        self._upper_threshold = torch.from_numpy(
-            np.quantile(z, self.upper_percentile, axis=0).astype(np.float32)
+        upper = torch.as_tensor(
+            np.quantile(z_np, self.upper_percentile, axis=0), device=z.device, dtype=torch.float32
         )
+        self._lower_threshold = lower
+        self._upper_threshold = upper
 
-        log.info(
-            f"Lower threshold range: [{self._lower_threshold.min():.2f}, {self._lower_threshold.max():.2f}]"
-        )
-        log.info(
-            f"Upper threshold range: [{self._upper_threshold.min():.2f}, {self._upper_threshold.max():.2f}]"
-        )
+        log.info(f"Lower threshold range: [{lower.min():.2f}, {lower.max():.2f}]")
+        log.info(f"Upper threshold range: [{upper.min():.2f}, {upper.max():.2f}]")
         return self
 
     def fit(self, data_loader: DataLoader) -> Self:
@@ -164,8 +167,7 @@ class VRA(FeatureMapsDetector):
         :return: self
         :raise ValueError: if the loader contains no ID samples
         """
-        backbone = self._require_producer()
-        device = self._fit_device()
+        self._require_producer()
 
         # NOTE: unlike pytorch_ood.utils.extract_features (which flattens each sample
         # to a 1-D vector, for pooled-feature detectors), the per-dimension clipping
@@ -173,17 +175,19 @@ class VRA(FeatureMapsDetector):
         # shape to be preserved, since predict_feature_maps() clips un-flattened
         # feature maps of that same shape.
         zs, ys = [], []
+        fit_device = None
         with torch.no_grad():
             for x, y in _id_batches(data_loader):
-                zs.append(backbone(x.to(device)).detach().cpu())
+                out = self._call_producer(x)
+                if fit_device is None:
+                    fit_device = out.device
+                zs.append(out.detach().cpu())
                 ys.append(y.cpu())
 
         z = torch.cat(zs, dim=0)
         y = torch.cat(ys, dim=0)
-        self.fit_feature_maps(z, y)
+        self._fit_placed(self.fit_feature_maps, fit_device, z, y)
         return self
 
     def _clip(self, z: Tensor) -> Tensor:
-        lower = self._lower_threshold.to(z.device)
-        upper = self._upper_threshold.to(z.device)
-        return z.clip(min=lower, max=upper)
+        return z.clip(min=self._lower_threshold, max=self._upper_threshold)

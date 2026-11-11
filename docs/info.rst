@@ -74,11 +74,26 @@ data samples (also called *unknown* data), whether available during training or 
 assigned target values less than zero (:math:`< 0`).
 
 
-Other design features
+Devices
 ========================
-We aim to make usage user-friendly.
-Sometimes, this comes at the price of performance.
+A detector computes on one device: the device of the tensors it holds, such as weights you
+passed or statistics it fitted, and of the ``head`` you gave it.
+:attr:`detector.device <pytorch_ood.api.Detector.device>` reads it from them.
 
-In some cases, we might, for example, move tensors from one device to another so that computations
-do not throw exceptions because of a device mismatch. While letting users manage tensor device placement on their own could lead to
-better performance, it would place more burden on them.
+- Raw inputs are sent to your model, so ``detector(x)`` and ``detector.fit(loader)`` work
+  with inputs on the CPU and a model on the GPU.
+- ``fit(loader)`` creates the state of the detector where your model returns its output. If
+  the model is on the GPU, so is the fitted detector, without any further call.
+- Features or logits that you pass to ``predict_features``, ``fit_features`` and the like are
+  not moved for you. If they are on another device than the detector, a
+  :class:`~pytorch_ood.api.DeviceMismatchError` names both devices and how to fix it. Labels
+  have to be on the device of the features.
+- :meth:`detector.to(device) <pytorch_ood.api.Detector.to>` moves the detector, together with
+  the model and head you gave it. Use it when you moved your model after building or fitting
+  the detector: tensors that a detector copied from your model, or fitted, do not follow the
+  model on their own.
+
+A detector that holds no tensors and no head, such as
+:class:`~pytorch_ood.detector.MaxSoftmax`, has no device and scores what it gets where it is.
+A nearest-neighbor search (:class:`~pytorch_ood.detector.KNN`) keeps its reference set on its
+own device and accepts queries from any device.

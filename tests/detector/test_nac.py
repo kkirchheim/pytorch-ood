@@ -53,7 +53,6 @@ class TestNACUE:
         m_bins=50,
         alpha=10.0,
         o_star=10,
-        device=None,
     ) -> NACUE:
         return NACUE(
             model=model,
@@ -61,7 +60,6 @@ class TestNACUE:
             m_bins=m_bins,
             alpha=alpha,
             o_star=o_star,
-            device=device,
         )
 
     def test_layer_config_validation_lengths(self):
@@ -74,8 +72,20 @@ class TestNACUE:
                 m_bins=[50],  # mismatch: 2 layers but 1 value
                 alpha=[20.0, 20.0],
                 o_star=[5, 10],
-                device="cpu",
             )
+
+    def test_no_hooks_or_captures_are_left(self):
+        """Also when predict fails, the hooks are removed and no capture (which holds the graph of
+        the batch) is kept."""
+        model = TinyConvClassifier(num_classes=3).eval()
+        detector = self._make_detector(model, layers=[model.block2, model.bn])
+        x = torch.randn(8, 3, 16, 16)
+        detector.fit(DataLoader(TensorDataset(x, torch.arange(8) % 3), batch_size=4))
+        detector(x)
+        assert detector._captured == []
+        with pytest.raises(RuntimeError):
+            detector(torch.randn(8, 5, 16, 16))  # wrong number of channels
+        assert not model.block2._forward_hooks and not model.bn._forward_hooks
 
     def test_mock_performance(self):
         """
@@ -128,10 +138,8 @@ class TestNACUE:
             m_bins=[50, 50],
             alpha=[20.0, 20.0],
             o_star=[10, 10],
-            device="cpu",
         )
         fit_loader = DataLoader(TensorDataset(x_train, y_train), batch_size=32)
-        detector.to("cpu")
         detector.fit(fit_loader)
 
         # Score ID and OOD

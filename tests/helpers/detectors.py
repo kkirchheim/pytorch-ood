@@ -123,6 +123,11 @@ class TinyConvDetectorModel(nn.Module):
         return self.fc(self.features(x))
 
 
+def _device_of(model: nn.Module) -> torch.device:
+    """Tensors that are passed to a detector have to be on the device of its model."""
+    return next(model.parameters()).device
+
+
 def _classifier() -> ClassificationModel:
     return ClassificationModel().eval()
 
@@ -170,7 +175,12 @@ DETECTOR_CASES = [
     DetectorCase("KLMatching", _classifier, KLMatching, VECTOR),
     DetectorCase("ODIN", _classifier, lambda m: ODIN(m, eps=0.001), VECTOR),
     DetectorCase("OpenMax", _classifier, lambda m: OpenMax(m, tailsize=3, alpha=2), VECTOR),
-    DetectorCase("WeightedEBO", _classifier, lambda m: WeightedEBO(m, torch.ones(1, 3)), VECTOR),
+    DetectorCase(
+        "WeightedEBO",
+        _classifier,
+        lambda m: WeightedEBO(m, torch.ones(1, 3, device=_device_of(m))),
+        VECTOR,
+    ),
     DetectorCase("MCD", _classifier, lambda m: MCD(m, samples=4, mode="var"), VECTOR),
     # features
     DetectorCase("KNN", _classifier, lambda m: KNN(m.features, k=3), VECTOR),
@@ -180,7 +190,7 @@ DETECTOR_CASES = [
         _classifier,
         lambda m: MCM(
             encoder=m.features,
-            text_embeddings=F.normalize(torch.randn(3, 10), dim=-1),
+            text_embeddings=F.normalize(torch.randn(3, 10), dim=-1).to(_device_of(m)),
             temperature=1.0,
         ),
         VECTOR,

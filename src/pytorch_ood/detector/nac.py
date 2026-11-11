@@ -129,6 +129,7 @@ class NACUE(GradientDetector):
     )
 
     requires_fit = True
+    _producer_name = "model"
 
     def __init__(
         self,
@@ -138,7 +139,6 @@ class NACUE(GradientDetector):
         alpha: Union[float, Sequence[float]] = 100.0,
         o_star: Union[int, Sequence[int]] = 50,
         feature_reduce: Optional[Callable[[Tensor], Tensor]] = None,
-        device: Optional[Union[str, torch.device]] = None,
     ):
         """
         :param model: A classifier that returns logits of shape :math:`B \\times C`, where :math:`B` denotes the batch size and
@@ -154,12 +154,10 @@ class NACUE(GradientDetector):
         :param feature_reduce: Function mapping a layer output tensor to a 2D tensor of shape :math:`B \\times N`, where :math:`B`
                               denotes the batch size and :math:`N` the number of neurons. Defaults to: identity for tensors of
                               shape :math:`B \\times N`, spatial mean for tensors of shape :math:`B \\times C \\times H \\times W`, otherwise flatten.
-        :param device: Optional device used during fitting and prediction.
         """
         self.model = model
         self.layers = list(layers)
         self.feature_reduce = feature_reduce or _default_feature_reduce
-        self._device = torch.device(device) if device is not None else None
 
         def _expand(v, cast):
             if isinstance(v, (list, tuple)):
@@ -183,7 +181,8 @@ class NACUE(GradientDetector):
 
     def fit(self, data_loader: DataLoader) -> "NACUE":
         """
-        Collect the activation histograms of all neurons. Calls ``model.eval()``.
+        Collect the activation histograms of all neurons. Calls ``model.eval()``. Inputs are sent
+        to the device of ``model``; the histograms are kept on the CPU.
 
         :param data_loader: loader with ID samples; batches may be tensors or ``(x, y)`` tuples.
             In tuples, OOD samples (labels :math:`< 0`) are ignored. Gradients are required, so the
@@ -195,26 +194,30 @@ class NACUE(GradientDetector):
             raise ModelNotSetException("NACUE requires a model.")
         self.model.eval()
 
-        if self.device is not None:
-            self.to(self.device)
-
         self._init_hooks()
+        try:
+            self._fit_histograms(data_loader)
+        finally:
+            self._remove_hooks()
+            self._captured.clear()
+        self._fitted = True
+        return self
 
+    def _fit_histograms(self, data_loader: DataLoader) -> None:
         def id_inputs():
             # batches may be plain tensors, without labels
             batches = (
                 (b[0], b[1]) if isinstance(b, (tuple, list)) else (b, None) for b in data_loader
             )
             for x, _ in _id_batches(batches):
-                yield x.to(self.device) if self.device is not None else x
+                yield x
 
         # First pass: initialize histograms (need N per layer)
         self._stats = []
         with torch.enable_grad():
             for x in id_inputs():
                 self._captured.clear()
-                logits = self.model(x)
-                _ = logits.sum()
+                self._call_producer(x)
 
                 if not self._stats:
                     for li, z in enumerate(self._captured):
@@ -230,7 +233,7 @@ class NACUE(GradientDetector):
         for x in id_inputs():
             with torch.enable_grad():
                 self._captured.clear()
-                logits = self.model(x)
+                logits = self._call_producer(x)
                 p = torch.softmax(logits, dim=1)
                 dkl = -(torch.log(p + 1e-12)).mean(dim=1)
                 loss = dkl.sum()
@@ -260,16 +263,14 @@ class NACUE(GradientDetector):
 
                     ones = torch.ones_like(index_flat, dtype=torch.long)
                     counts_flat = self._stats[li].counts.view(-1)
+                    # the histograms stay on the CPU (to be reworked)
                     counts_flat.scatter_add_(0, index_flat.to("cpu"), ones.to("cpu"))
-
-        self._fitted = True
-        self._remove_hooks()
-        return self
 
     def predict(self, x: Tensor) -> Tensor:
         """
-        :param x: input batch of shape :math:`B \\times C \\times H \\times W`. Gradients are
-            required, so the call must not be wrapped in ``torch.no_grad``.
+        :param x: input batch of shape :math:`B \\times C \\times H \\times W`, sent to the device
+            of ``model``. Gradients are required, so the call must not be wrapped in
+            ``torch.no_grad``.
         :return: outlier scores of shape :math:`B`
         """
         if self.model is None:
@@ -277,15 +278,19 @@ class NACUE(GradientDetector):
         if not self._fitted:
             raise RequiresFittingException("Call `fit` before `predict`.")
         self.model.eval()
-        if self.device is not None:
-            self.model.to(self.device)
-            x = x.to(self.device)
 
         self._init_hooks()
+        try:
+            return self._score(x)
+        finally:
+            self._remove_hooks()
+            # the captures hold the graph of the batch
+            self._captured.clear()
 
+    def _score(self, x: Tensor) -> Tensor:
         with torch.enable_grad():
             self._captured.clear()
-            logits = self.model(x)
+            logits = self._call_producer(x)
             p = torch.softmax(logits, dim=1)
             dkl = -(torch.log(p + 1e-12)).mean(dim=1)  # (B,)
             loss = dkl.sum()
@@ -300,6 +305,7 @@ class NACUE(GradientDetector):
                 m = self._stats[li].m
                 idx = _bin_indices_geometric(z_hat.detach(), m=m)  # (B, N)
 
+                # the histograms are on the CPU (to be reworked)
                 counts = self._stats[li].counts.to(idx.device)  # (N, M)
                 # gather counts for each (sample, neuron)
                 # idx_T: (N, B) to gather along dim=1
@@ -312,7 +318,6 @@ class NACUE(GradientDetector):
 
             id_likeness = torch.stack(layer_scores, dim=0).sum(dim=0)  # (B,)
             outlier_score = -id_likeness  # pytorch-ood convention: larger => more outlier
-        self._remove_hooks()
         return outlier_score.detach()
 
     # ----------------------------- internals -----------------------------

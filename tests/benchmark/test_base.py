@@ -11,6 +11,7 @@ from pytorch_ood.api import FeaturesDetector
 from pytorch_ood.benchmark import Benchmark
 from pytorch_ood.benchmark import base as base_module
 from pytorch_ood.detector import EnergyBased, MahalanobisODIN, MaxSoftmax
+from tests.helpers import requires
 
 
 class ToyBenchmark(Benchmark):
@@ -396,3 +397,62 @@ def test_producer_without_weights_is_only_shared_within_one_call(wrap, tmp_path)
     benchmark.evaluate(detectors, **LOADER, **caching)
     assert len(calls) == 4
     assert not list(tmp_path.iterdir())
+
+
+# --- devices ------------------------------------------------------------------------------------
+
+
+def _toy_detectors(model):
+    """Without a device (MaxSoftmax), and with fitted state (Mahalanobis)."""
+    from pytorch_ood.detector import Mahalanobis
+
+    fit_loader = DataLoader(ToyBenchmark().train_set(), batch_size=2)
+    return [MaxSoftmax(model), Mahalanobis(model).fit(fit_loader)]
+
+
+@requires(cuda=1)
+@pytest.mark.parametrize("cache", [False, True], ids=["raw", "cached"])
+def test_evaluate_leaves_detector_and_model_on_their_device(cache, accelerator):
+    model = CountingLinear().to(accelerator)
+    detectors = _toy_detectors(model)
+
+    results = ToyBenchmark().evaluate(detectors, loader_kwargs={"batch_size": 2}, cache=cache)
+
+    assert next(model.parameters()).device == accelerator
+    assert detectors[1].device == accelerator
+    assert all(0.0 <= r["AUROC"] <= 1.0 for r in results)
+
+
+@requires(cuda=1)
+def test_evaluate_moves_detector_and_model_to_the_given_device(accelerator):
+    model = CountingLinear()
+    detectors = _toy_detectors(model)
+
+    results = ToyBenchmark().evaluate(
+        detectors, loader_kwargs={"batch_size": 2}, device=accelerator, cache=True
+    )
+
+    assert next(model.parameters()).device == accelerator
+    assert detectors[1].device == accelerator
+    assert all(0.0 <= r["AUROC"] <= 1.0 for r in results)
+
+
+@requires(cuda=1)
+def test_evaluate_scores_cached_outputs_on_the_given_device(accelerator, monkeypatch):
+    seen = []
+    predict_logits = MaxSoftmax.predict_logits
+
+    def spy(self, logits):
+        seen.append(logits.device)
+        return predict_logits(self, logits)
+
+    monkeypatch.setattr(MaxSoftmax, "predict_logits", spy)
+
+    ToyBenchmark().evaluate(
+        MaxSoftmax(CountingLinear()), loader_kwargs={"batch_size": 2}, device=accelerator
+    )
+    ToyBenchmark().evaluate(
+        MaxSoftmax(CountingLinear().to(accelerator)), loader_kwargs={"batch_size": 2}
+    )
+
+    assert seen == [accelerator, torch.device("cpu")]

@@ -123,6 +123,8 @@ class ASH(FeatureMapsDetector):
         "percentile": [0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95],
     }
 
+    _head_names = ("head",)
+
     def __init__(
         self,
         backbone: Callable[[Tensor], Tensor],

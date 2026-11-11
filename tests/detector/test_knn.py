@@ -44,10 +44,12 @@ def test_zero_vectors_give_finite_scores():
     assert torch.isfinite(detector.predict_features(z_test)).all()
 
 
-def test_fit_features_moves_unpinned_reference_to_detector_device():
+def test_fit_features_keeps_unpinned_reference_where_the_features_are():
+    """KNN has no device of its own: the encoder's device does not decide where the set goes."""
     detector = KNN(torch.nn.Linear(4, 4).to("meta"), k=3)
     detector.fit_features(torch.randn(20, 4), torch.zeros(20, dtype=torch.long))
-    assert detector.search.reference.device.type == "meta"
+    assert detector.device is None
+    assert detector.search.reference.device.type == "cpu"
 
 
 def test_sequential_encoder():

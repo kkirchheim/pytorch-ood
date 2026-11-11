@@ -47,9 +47,10 @@ test_loader = DataLoader(dataset_in_test + dataset_out_test, batch_size=256, num
 model = load_model("wrn-40-2/cifar10/crossentropy").to(device)
 
 # %%
-# Stage 2: Create the detector and build the feature bank from the training data.
+# Stage 2: Create the detector and build the feature bank from the training data. The bank is
+# built where the model is.
 detector = NNGuide(encoder=model.features, head=model.fc, k=10)
-detector.fit(train_loader, device=device)
+detector.fit(train_loader)
 
 # %%
 # Stage 3: Evaluate

@@ -2,7 +2,9 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
+from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector import Mahalanobis, MultiMahalanobis
+from tests.helpers import requires
 
 
 def _random_gaussians(n, d, n_classes, g):
@@ -49,3 +51,23 @@ def test_feature_maps_are_averaged_spatially():
     expected = detector.predict_structured(means)
     torch.testing.assert_close(detector.predict_structured(maps), expected)
     torch.testing.assert_close(detector.predict(x), expected)
+
+
+@requires(cuda=1)
+def test_fit_structured_checks_devices(accelerator):
+    """fit_structured is not wrapped, so it checks itself: the labels have to be with the
+    features, all layers on one device, and a fitted detector takes features only on its own."""
+    g = torch.Generator().manual_seed(0)
+    zs = [torch.randn(30, 4, generator=g), torch.randn(30, 5, generator=g)]
+    y = torch.arange(30) % 3
+    detector = MultiMahalanobis([torch.nn.Identity()] * 2)
+    with pytest.raises(DeviceMismatchError, match="y is on"):
+        detector.fit_structured(zs, y.to(accelerator))
+    with pytest.raises(DeviceMismatchError, match=r"zs\[1\] is on"):
+        detector.fit_structured([zs[0], zs[1].to(accelerator)], y)
+
+    detector.fit_structured(zs, y)
+    with pytest.raises(DeviceMismatchError, match=r"zs\[0\] is on"):
+        detector.fit_structured([z.to(accelerator) for z in zs], y.to(accelerator))
+    detector.to(accelerator).fit_structured([z.to(accelerator) for z in zs], y.to(accelerator))
+    assert detector.device == accelerator

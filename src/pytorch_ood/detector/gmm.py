@@ -75,10 +75,10 @@ class GMM(FeaturesDetector):
         :raises ValueError: if no in-distribution sample is present, or a covariance matrix is not
             positive definite even with the regularization ``reg``
         """
-        device = self.device or z.device
+        device = z.device
         dtype = _linalg_dtype(device)
-        z = z.detach().to(device, dtype)
-        y = labels.to(device).long()
+        z = z.detach().to(dtype)
+        y = labels.long()
 
         classes = y.unique()
         n_total, d = z.shape
@@ -98,12 +98,14 @@ class GMM(FeaturesDetector):
             mu.append(mu_c)
             precision.append(torch.cholesky_inverse(chol))
             log_det.append(2 * chol.diagonal().log().sum())
-            log_weights.append(torch.tensor(z_c.shape[0] / n_total, dtype=dtype).log())
+            log_weights.append(
+                torch.tensor(z_c.shape[0] / n_total, device=device, dtype=dtype).log()
+            )
 
         self._mu = torch.stack(mu)  # (K, D)
         self._precision = torch.stack(precision)  # (K, D, D)
         self._log_det = torch.stack(log_det)  # (K,)
-        self._log_weights = torch.stack(log_weights).to(device)  # (K,)
+        self._log_weights = torch.stack(log_weights)  # (K,)
         return self
 
     def predict_features(self, z: Tensor) -> Tensor:
@@ -119,7 +121,7 @@ class GMM(FeaturesDetector):
 
         # negative log-likelihoods overflow float16
         dtype = torch.promote_types(z.dtype, torch.float32)
-        z = z.detach().to(self._mu.device, self._mu.dtype)
+        z = z.detach().to(self._mu.dtype)
         d = z.shape[1]
         diff = z.unsqueeze(0) - self._mu.unsqueeze(1)  # (K, B, D)
         # squared Mahalanobis distance to each class, (B, K)

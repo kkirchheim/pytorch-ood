@@ -88,6 +88,8 @@ class RankFeat(FeatureMapsDetector):
         ai_coded=True,
     )
 
+    _head_names = ("head",)
+
     def __init__(
         self,
         backbone: Callable[[Tensor], Tensor],

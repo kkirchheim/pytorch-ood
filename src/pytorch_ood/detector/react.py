@@ -71,6 +71,9 @@ class ReAct(FeatureMapsDetector):
     )
 
     requires_fit = True
+    _head_names = ("head",)
+    #: the fit set stays on the CPU: the quantiles are computed with NumPy
+    _fit_accepts_any_device = True
 
     #: Default search space for :class:`pytorch_ood.utils.GridSearch`, with fractions in :math:`[0, 1]`.
     #: Tuning re-fits the detector so the threshold is re-estimated for each percentile.
@@ -117,12 +120,11 @@ class ReAct(FeatureMapsDetector):
         :raises ModelNotSetException: if the detector has no ``backbone``
         :raises ValueError: if the loader contains no ID samples
         """
-        backbone = self._require_producer()
-        device = self._fit_device()
+        self._require_producer()
 
         activations = []
         for x, _ in _id_batches(data_loader):
-            z = backbone(x.to(device))
+            z = self._call_producer(x)
             activations.append(z.detach().flatten().cpu())
 
         self._set_threshold_from_activations(torch.cat(activations))

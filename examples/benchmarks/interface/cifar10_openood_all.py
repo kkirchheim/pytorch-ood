@@ -136,7 +136,6 @@ def build_detectors(model, norm_std):
         m_bins=[200, 200, 200],
         alpha=[150.0, 200.0, 250.0],
         o_star=[25, 50, 100],
-        device=device,
     )
 
     return detectors

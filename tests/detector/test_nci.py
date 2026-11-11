@@ -1,11 +1,13 @@
+import pytest
 import torch
 import torch.nn.functional as F
 from torch.optim import SGD
 from torch.utils.data import DataLoader
 
+from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector import NCI
 from pytorch_ood.metrics import OODMetrics
-from tests.helpers import ClassificationModel, sample_dataset
+from tests.helpers import ClassificationModel, requires, sample_dataset
 
 
 def test_full():
@@ -51,3 +53,20 @@ def _train_model(loader):
             sgd.step()
             print(f"Accuracy: {(y_hat.argmax(dim=1) == y).float().mean()}")
     return model
+
+
+@requires(cuda=1)
+def test_copied_head_follows_the_detector(accelerator):
+    head = torch.nn.Linear(5, 3)
+    detector = NCI(encoder=None, head=head)
+    z = torch.randn(20, 5)
+    detector.fit_features(z)
+
+    with pytest.raises(DeviceMismatchError):
+        detector.predict_features(z.to(accelerator))
+
+    detector.to(accelerator)
+    assert detector.head is not head
+    assert detector.global_mean.device == accelerator
+    assert detector.predict_features(z.to(accelerator)).device == accelerator
+    assert next(head.parameters()).device.type == "cpu"

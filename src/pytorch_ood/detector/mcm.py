@@ -91,6 +91,6 @@ class MCM(FeaturesDetector):
             raise RequiresFittingException
 
         z_norm = F.normalize(z.float(), dim=-1)
-        t_norm = F.normalize(self.text_embeddings.to(z.device).float(), dim=-1)
+        t_norm = F.normalize(self.text_embeddings.float(), dim=-1)
         similarities = z_norm @ t_norm.T / self.temperature
         return -similarities.softmax(dim=-1).max(dim=-1).values

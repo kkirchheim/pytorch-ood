@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from pytorch_ood.api import (
     Detector,
+    DeviceMismatchError,
     FeatureMapsDetector,
     FeaturesDetector,
     GradientDetector,
@@ -270,18 +271,48 @@ def _assert_scores_on(scores: Tensor, device: torch.device):
 
 @requires(cuda=1)
 @pytest.mark.parametrize("case", _cases())
-def test_cpu_inputs_are_scored_on_the_device_of_the_detector(
+def test_cpu_inputs_are_sent_to_the_model(
     case: DetectorCase, seed: torch.Generator, accelerator: torch.device
 ):
     detector = _fitted(case, device=accelerator)
 
-    assert detector.device == accelerator
+    assert detector.device in (None, accelerator)
     _assert_scores_on(detector(_inputs(case, seed)), accelerator)
 
 
 @requires(cuda=1)
+@pytest.mark.parametrize("case", _cases())
+def test_fit_creates_state_on_the_device_of_the_model(
+    case: DetectorCase, seed: torch.Generator, accelerator: torch.device
+):
+    detector = _fitted(case, model=case.model().to(accelerator))
+
+    assert detector.device in (None, accelerator)
+    _assert_scores_on(detector(_inputs(case, seed).to(accelerator)), accelerator)
+
+
+def _on(value, device):
+    """A tensor, or a list of tensors, on ``device``."""
+    return [_on(v, device) for v in value] if isinstance(value, list) else value.to(device)
+
+
+def _assert_scored_only_on_the_device_of_the_detector(detector: Detector, predict, arguments):
+    """Arguments on the device of the detector are scored there, on another device they raise.
+    A detector without a device scores them where they are."""
+    device = detector.device
+    cpu = [_on(a, "cpu") for a in arguments]
+
+    if device is None:
+        _assert_scores_on(predict(*cpu), torch.device("cpu"))
+    else:
+        _assert_scores_on(predict(*(_on(a, device) for a in arguments)), device)
+        with pytest.raises(DeviceMismatchError):
+            predict(*cpu)
+
+
+@requires(cuda=1)
 @pytest.mark.parametrize("case", _cases(_produced))
-def test_cpu_representations_are_scored_on_the_device_of_the_detector(
+def test_representations_have_to_be_on_the_device_of_the_detector(
     case: DetectorCase, seed: torch.Generator, accelerator: torch.device
 ):
     detector = _fitted(case, device=accelerator)
@@ -289,7 +320,25 @@ def test_cpu_representations_are_scored_on_the_device_of_the_detector(
     with torch.no_grad():
         z = getattr(detector, representation.producer)(_inputs(case, seed).to(accelerator))
 
-    _assert_scores_on(getattr(detector, f"predict_{representation.kind}")(z.cpu()), accelerator)
+    _assert_scored_only_on_the_device_of_the_detector(
+        detector, getattr(detector, f"predict_{representation.kind}"), [z]
+    )
+
+
+@requires(cuda=1)
+@pytest.mark.parametrize("case", _cases(lambda cls: _produced(cls) and _fits(cls)))
+def test_fit_on_a_representation_creates_state_on_its_device(
+    case: DetectorCase, accelerator: torch.device
+):
+    detector = case.detector(case.model().to(accelerator))
+    representation = _produced(type(detector))
+    x, y = _concatenated(case.make_fit_loader())
+    with torch.no_grad():
+        z = getattr(detector, representation.producer)(x.to(accelerator))
+
+    getattr(detector, f"fit_{representation.kind}")(z, y.to(accelerator))
+
+    assert detector.device in (None, accelerator)
 
 
 #: the arguments of ``predict_structured`` differ per detector
@@ -301,12 +350,14 @@ STRUCTURED_INPUTS = {
 
 @requires(cuda=1)
 @pytest.mark.parametrize("case", _cases(lambda cls: issubclass(cls, StructuredDetector)))
-def test_cpu_structured_inputs_are_scored_on_the_device_of_the_detector(
+def test_structured_inputs_have_to_be_on_the_device_of_the_detector(
     case: DetectorCase, accelerator: torch.device
 ):
     detector = _fitted(case, device=accelerator)
 
-    _assert_scores_on(detector.predict_structured(*STRUCTURED_INPUTS[case.name]()), accelerator)
+    _assert_scored_only_on_the_device_of_the_detector(
+        detector, detector.predict_structured, STRUCTURED_INPUTS[case.name]()
+    )
 
 
 # --- preconditions ------------------------------------------------------------------------------
@@ -500,16 +551,7 @@ def test_model_parameters_and_buffers_are_unchanged(case: DetectorCase, seed: to
         assert torch.equal(after[key], value), key
 
 
-@pytest.mark.parametrize(
-    "case",
-    _cases(
-        marks={
-            "MahalanobisODIN": pytest.mark.xfail(
-                strict=True, reason="leaves .grad on the encoder's parameters"
-            )
-        }
-    ),
-)
+@pytest.mark.parametrize("case", _cases())
 def test_no_gradients_left_on_the_model(case: DetectorCase, seed: torch.Generator):
     model = case.model()
 

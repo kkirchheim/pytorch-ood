@@ -65,6 +65,7 @@ class fDBD(FeaturesDetector):
     )
 
     requires_fit = True
+    _head_names = ("head",)
 
     #: Default search space for :class:`pytorch_ood.utils.GridSearch`: the normalizer of the score.
     hyperparameter_space = {"distance_as_normalizer": [True, False]}
@@ -84,7 +85,7 @@ class fDBD(FeaturesDetector):
         self.train_mean: Tensor = None
         self._denom_matrix: Tensor = None
 
-    def _precompute_denom_matrix(self) -> None:
+    def _precompute_denom_matrix(self) -> Tensor:
         """
         Precompute the pairwise weight-difference norms matrix.
         ``denom_matrix[p, c] = ||w_p - w_c||_2``, with diagonal set to 1 to avoid division by zero.
@@ -96,7 +97,7 @@ class fDBD(FeaturesDetector):
         denom = diff.norm(dim=2)  # (C, C)
         # avoid division by zero on diagonal
         denom[torch.arange(n_classes), torch.arange(n_classes)] = 1.0
-        self._denom_matrix = denom
+        return denom
 
     def fit_features(self, z: Tensor, y: Optional[Tensor] = None) -> Self:
         """
@@ -107,10 +108,11 @@ class fDBD(FeaturesDetector):
             If ``None``, all features are used.
         :return: the fitted detector
         """
-        device = self.device or z.device
-        z = z.detach().to(device).float()
-        self.train_mean = z.mean(dim=0)
-        self._precompute_denom_matrix()
+        z = z.detach().float()
+        train_mean = z.mean(dim=0)
+        denom_matrix = self._precompute_denom_matrix()
+        self.train_mean = train_mean
+        self._denom_matrix = denom_matrix
         return self
 
     @torch.no_grad()
@@ -124,14 +126,10 @@ class fDBD(FeaturesDetector):
         if self.train_mean is None:
             raise RequiresFittingException()
 
-        device = z.device
         z = z.float()
-        head = self.head.to(device)
-        train_mean = self.train_mean.to(device)
-        denom_matrix = self._denom_matrix.to(device)
 
         # compute logits
-        logits = head(z)  # (N, C)
+        logits = self.head(z)  # (N, C)
 
         # predicted class and its logit value
         max_logits, pred_classes = logits.max(dim=1)  # (N,)
@@ -140,14 +138,14 @@ class fDBD(FeaturesDetector):
         logit_diff = torch.abs(logits - max_logits.unsqueeze(1))  # (N, C)
 
         # weight-difference norms for each sample's predicted class
-        weight_norms = denom_matrix[pred_classes]  # (N, C)
+        weight_norms = self._denom_matrix[pred_classes]  # (N, C)
 
         # per-boundary distances, summed over all classes (diagonal contributes 0 since logit_diff is 0 there)
         boundary_sum = (logit_diff / weight_norms).sum(dim=1)  # (N,)
 
         # normalize by distance to training mean, or by the feature norm
         if self.distance_as_normalizer:
-            feat_dist = (z - train_mean).norm(dim=1)  # (N,)
+            feat_dist = (z - self.train_mean).norm(dim=1)  # (N,)
         else:
             feat_dist = z.norm(dim=1)  # (N,)
         # guard against zero-norm features

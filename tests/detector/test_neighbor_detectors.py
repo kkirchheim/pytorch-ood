@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from torch.utils.data import DataLoader, TensorDataset
 
 from pytorch_ood.detector import KNN, NNGuide
 from pytorch_ood.utils import NearestNeighborSearch, TorchNearestNeighbors
@@ -33,13 +34,13 @@ class _BruteForceSearch(NearestNeighborSearch):
 
 @pytest.fixture(params=["KNN", "NNGuide"])
 def case(request):
-    """A factory for the detector and its metric. The detectors of one test share their modules,
-    which also give them a device."""
+    """A factory for the detector and its metric. The detectors of one test share their modules.
+    NNGuide's head gives it a device; KNN has none."""
+    encoder = torch.nn.Linear(4, 4)
     if request.param == "KNN":
-        encoder = torch.nn.Linear(4, 4)
         return (lambda **kwargs: KNN(encoder, **kwargs)), "sqeuclidean"
     head = torch.nn.Linear(4, 3)
-    return (lambda **kwargs: NNGuide(None, head, **kwargs)), "inner_product"
+    return (lambda **kwargs: NNGuide(encoder, head, **kwargs)), "inner_product"
 
 
 @pytest.fixture
@@ -162,9 +163,31 @@ def test_on_accelerator_matches_cpu(case, data, accelerator):
     make = case[0]
     z, labels, queries = data
     expected = make(k=5).fit_features(z, labels).predict_features(queries)
-    # CPU features into a detector on the accelerator: the search follows the detector
-    detector = make(k=5).to(accelerator).fit_features(z, labels)
+    detector = make(k=5).to(accelerator).fit_features(z.to(accelerator), labels.to(accelerator))
     assert detector.search.reference.device == accelerator
-    scores = detector.predict_features(queries)
+    scores = detector.predict_features(queries.to(accelerator))
     assert scores.device == accelerator
     torch.testing.assert_close(scores.cpu(), expected)
+
+
+class _RecordingSearch(TorchNearestNeighbors):
+    """Records the device of the set it is fitted with."""
+
+    def fit(self, reference):
+        self.fitted_on = reference.device
+        return super().fit(reference)
+
+
+@requires(cuda=1)
+@pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned"])
+def test_fit_with_the_model_on_the_accelerator(case, data, accelerator, pinned):
+    """fit(loader) hands the set to the search on the CPU, so that a search pinned to the CPU
+    never has it on the accelerator; an unpinned search is moved to the model's device."""
+    make, metric = case
+    z, labels, queries = data
+    search = _RecordingSearch(device="cpu" if pinned else None, metric=metric)
+    detector = make(k=3, search=search).to(accelerator)
+    detector.fit(DataLoader(TensorDataset(z, labels), batch_size=16))
+    assert search.fitted_on.type == "cpu"
+    assert search.reference.device == (torch.device("cpu") if pinned else accelerator)
+    assert detector.predict(queries).device == accelerator

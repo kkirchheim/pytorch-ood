@@ -7,6 +7,7 @@
 
 """
 
+import math
 from typing import Callable, Optional
 
 import torch
@@ -63,6 +64,7 @@ class PNML(FeaturesDetector):
     )
 
     requires_fit = True
+    _head_names = ("head",)
 
     def __init__(
         self,
@@ -81,7 +83,6 @@ class PNML(FeaturesDetector):
         self.head = head
         self.eps = eps
         self._feature_projector = None
-        self._log_num_classes = None
 
     def fit_features(self, z: Tensor, labels: Tensor) -> Self:
         """
@@ -94,15 +95,12 @@ class PNML(FeaturesDetector):
         :return: self
         :raise ValueError: if the labels contain no ID samples
         """
-        target_device = self.device or z.device
-
-        z = z.detach().to(target_device)
+        z = z.detach()
 
         # X^+ (X^+)^T == pinv(X^T X): pinv of the (D, D) Gram matrix avoids an SVD of the (N, D)
         # features. In float64, since the float32 pinv cutoff discards directions the features span.
         gram = _gram_matrix(z, transform=lambda c: torch.nn.functional.normalize(c, p=2, dim=1))
         self._feature_projector = torch.linalg.pinv(gram, hermitian=True)
-        self._log_num_classes = None
         return self
 
     @torch.no_grad()
@@ -119,10 +117,9 @@ class PNML(FeaturesDetector):
         if self._feature_projector is None:
             raise RequiresFittingException()
 
-        device = self._feature_projector.device
         # the projector has large entries for directions of small variance, so the quadratic form is
         # evaluated in its (double) precision
-        z = z.detach().to(device, self._feature_projector.dtype)
+        z = z.detach().to(self._feature_projector.dtype)
         z = torch.nn.functional.normalize(z, p=2, dim=1)
 
         probs = torch.softmax(self.head(z.float()), dim=1)
@@ -134,7 +131,4 @@ class PNML(FeaturesDetector):
         regret_terms = probs / (probs + (1.0 - probs) * probs.pow(x_t_g.unsqueeze(1)))
         regret = torch.log(regret_terms.sum(dim=1))
 
-        if self._log_num_classes is None:
-            self._log_num_classes = torch.log(torch.tensor(float(probs.shape[1]), device=device))
-
-        return regret / self._log_num_classes
+        return regret / math.log(probs.shape[1])

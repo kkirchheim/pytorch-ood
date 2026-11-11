@@ -1,6 +1,9 @@
+import pytest
 import torch
 
+from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector import fDBD
+from tests.helpers import requires
 
 
 def _reference_fdbd(z, train_mean, w, b, distance_as_normalizer):
@@ -56,3 +59,23 @@ class TestfDBDNormalizer:
 
     def test_feature_norm_as_normalizer(self):
         self._check(distance_as_normalizer=False)
+
+
+@requires(cuda=1)
+def test_head_on_accelerator_is_not_moved(accelerator):
+    torch.manual_seed(0)
+    head = torch.nn.Linear(10, 4).to(accelerator)
+    z = torch.randn(32, 10, device=accelerator)
+    detector = fDBD(None, head)
+
+    with pytest.raises(DeviceMismatchError):
+        detector.fit_features(z.cpu())
+
+    detector.fit_features(z)
+    assert detector.train_mean.device == accelerator
+    assert detector.device == accelerator
+
+    with pytest.raises(DeviceMismatchError):
+        detector.predict_features(z.cpu())
+    assert detector.predict_features(z).device == accelerator
+    assert next(head.parameters()).device == accelerator

@@ -79,18 +79,17 @@ class RMD(Mahalanobis):
         :return: self
         :raises ValueError: if the regularized covariance is not positive definite
         """
-        device = self.device or z.device
-
-        super(RMD, self).fit_features(z, y)
-
-        z_known = z.to(device)
+        gaussian = self._fit_class_gaussian(z, y)
 
         log.debug("Fitting background gaussian.")
         # one class covering all known samples
-        background_y = torch.zeros(len(z_known), dtype=torch.long, device=device)
+        background_y = torch.zeros(len(z), dtype=torch.long, device=z.device)
         background = _fit_gaussian(
-            z_known, background_y, n_classes=1, eps=self.eps, use_pinv=self.use_pinv
+            z, background_y, n_classes=1, eps=self.eps, use_pinv=self.use_pinv
         )
+        # assigned together, so that a failing fit leaves no half-new state
+        self.mu, self.cov, self.precision = gaussian.mu, gaussian.cov, gaussian.precision
+        self._whitening, self._whitened_mu = gaussian.whitening, gaussian.whitened_mu
         self.background_mu = background.mu[0]
         self.background_cov = background.cov
         self.background_precision = background.precision

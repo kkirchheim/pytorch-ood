@@ -11,10 +11,11 @@ from typing import List, Optional
 
 import torch
 from torch import Tensor
-from torch.nn import Module, Sequential
+from torch.nn import Module
 from torch.utils.data import DataLoader
 from typing_extensions import Self
 
+from .. import _device
 from ..api import (
     DetectorInfo,
     ModelNotSetException,
@@ -23,8 +24,7 @@ from ..api import (
     StructuredDetector,
     Task,
 )
-from ..utils import extract_feature_avg
-from ..utils.utils import _fit_gaussian, _id_rows_for_fit, _squared_mahalanobis
+from ..utils.utils import _fit_gaussian, _id_batches, _id_rows_for_fit, _squared_mahalanobis
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +70,7 @@ class MultiMahalanobis(StructuredDetector):
     )
 
     requires_fit = True
+    _producer_name = "model"
 
     def __init__(
         self,
@@ -113,57 +114,64 @@ class MultiMahalanobis(StructuredDetector):
 
         self.alpha = alpha  #: Per-layer weighting factors
 
+    def _pooled_features(self, x: Tensor) -> List[Tensor]:
+        """The spatial means of the outputs of the layers, each layer applied to the previous."""
+        zs = []
+        for layer in self.model:
+            x = layer(x)
+            zs.append(x.mean(dim=(2, 3)).reshape(x.shape[0], -1))
+        return zs
+
     def fit(self, data_loader: DataLoader) -> Self:
         """
-        Fit one gaussian to the features of each layer. Will average over feature maps.
+        Fit one gaussian to the features of each layer. Will average over feature maps. The
+        Gaussians are created on the device of the output of ``model``.
 
         :param data_loader: dataset to fit on.
         :return: self
         :raises ValueError: if the regularized covariance is not positive definite (e.g. ``eps=0``)
         :raises ModelNotSetException: if ``model`` is empty
+        :raises DeviceMismatchError: if the detector holds Gaussians on another device than the
+            output of ``model``
         """
         if not self.model:
             raise ModelNotSetException
 
-        device = self._fit_device()
+        zs: List[List[Tensor]] = [[] for _ in self.model]
+        ys: List[Tensor] = []
+        fit_device = None
+        with torch.no_grad():
+            for x, y in _id_batches(data_loader):
+                pooled = self._call_producer(x, call=self._pooled_features)
+                if fit_device is None:
+                    fit_device = _device.first_tensor(pooled).device
+                    _device.check_fit_device(self, fit_device)
+                for buffer, z in zip(zs, pooled):
+                    buffer.append(z.cpu())
+                ys.append(y.cpu())
 
-        zs = []
-
-        for layer_idx in range(len(self.model)):
-            # NOTE: this could be done more efficiently
-            model = Sequential(*self.model[: layer_idx + 1])
-            log.debug(f"Extracting for layer {layer_idx}")
-            z, y = extract_feature_avg(data_loader, model, device)
-            log.debug(f"Extracted {z.shape} features for {y.shape[0]} samples.")
-
-            zs.append(z)
-
-        return self.fit_structured(zs, y)
+        log.debug(f"Extracted features of {len(self.model)} layers.")
+        self._fit_placed(
+            self.fit_structured, fit_device, [torch.cat(z) for z in zs], torch.cat(ys)
+        )
+        return self
 
     def fit_structured(self, zs: List[Tensor], y: Tensor) -> Self:
         """
-        Fit parameters of the multivariate Gaussians.
+        Fit parameters of the multivariate Gaussians, on the device of ``zs``.
 
-        :param zs: list with one tensor per layer, each of shape :math:`N \\times D_i` or
-            :math:`N \\times C_i \\times H \\times W` (the spatial mean is taken)
-        :param y: class labels of shape :math:`N`, must contain all classes :math:`0, ..., K-1`;
-            OOD samples (labels below zero) are ignored with a warning
+        :param zs: list with one tensor per layer, each of shape :math:`N \\times D_i`, all on the
+            detector's device if it has one
+        :param y: class labels of shape :math:`N` on the device of ``zs``, must contain all
+            classes :math:`0, ..., K-1`; OOD samples (labels below zero) are ignored with a warning
         :return: self
         :raises ValueError: if the regularized covariance is not positive definite (e.g. ``eps=0``)
             or if there is no ID sample
+        :raises DeviceMismatchError: if ``zs`` is not on the detector's device or ``y`` not on the
+            device of ``zs``
         """
+        _device.check_device(self, [("zs", zs)], labels=("y", y))
         zs, y = _id_rows_for_fit(zs, y)
-        device = self.device or zs[0].device
-
-        y = y.to(device)
-
-        # reset any previously fitted parameters so re-fitting replaces them
-        # instead of appending (e.g. when re-fitting during hyperparameter search)
-        self.mu = []
-        self.cov = []
-        self.precision = []
-        self._whitening = []
-        self._whitened_mu = []
 
         classes = y.unique()
 
@@ -172,24 +180,21 @@ class MultiMahalanobis(StructuredDetector):
 
         n_classes = len(classes)
 
+        # computed into locals and assigned at the end, so that a refit replaces the parameters
+        gaussians = []
         for layer_idx, z in enumerate(zs):
-            org_device = z.device
-            z = z.to(device)
             log.debug(
                 f"Calculating mahalanobis parameters for layer {layer_idx} with {n_classes=} {z.shape=} {y.shape=}"
             )
-
-            gaussian = _fit_gaussian(
-                z, y, n_classes=n_classes, eps=self.eps, use_pinv=self.use_pinv
+            gaussians.append(
+                _fit_gaussian(z, y, n_classes=n_classes, eps=self.eps, use_pinv=self.use_pinv)
             )
 
-            self.mu.append(gaussian.mu)
-            self.cov.append(gaussian.cov)
-            self.precision.append(gaussian.precision)
-            self._whitening.append(gaussian.whitening)
-            self._whitened_mu.append(gaussian.whitened_mu)
-            z = z.to(org_device)
-
+        self.mu = [g.mu for g in gaussians]
+        self.cov = [g.cov for g in gaussians]
+        self.precision = [g.precision for g in gaussians]
+        self._whitening = [g.whitening for g in gaussians]
+        self._whitened_mu = [g.whitened_mu for g in gaussians]
         return self
 
     def _calc_gaussian_scores(self, z: Tensor, layer_idx) -> Tensor:
@@ -202,14 +207,12 @@ class MultiMahalanobis(StructuredDetector):
         )
 
     @torch.no_grad()
-    def predict_structured(self, zs: List[Tensor], device=None) -> Tensor:
+    def predict_structured(self, zs: List[Tensor]) -> Tensor:
         """
         Calculates the weighted sum of the per-layer Mahalanobis scores directly on features.
 
         :param zs: per-layer features, each of shape :math:`B \\times D_i` or
-            :math:`B \\times C_i \\times H \\times W`
-        :param device: device to use for computations. Defaults to the detector device,
-            or the device of ``zs[0]``.
+            :math:`B \\times C_i \\times H \\times W`, on the detector's device
         :return: outlier scores of shape :math:`B`
         :raises RequiresFittingException: if the detector was not fitted
         """
@@ -218,18 +221,12 @@ class MultiMahalanobis(StructuredDetector):
         if not getattr(self, "_whitening", None):
             raise RequiresFittingException
 
-        if device is None:
-            device = self.device or zs[0].device
-
         batch_size = zs[0].shape[0]
 
-        scores = torch.empty(batch_size, len(zs), device=device)
+        scores = torch.empty(batch_size, len(zs), device=zs[0].device)
 
         for layer_idx, z in enumerate(zs):
-            org_device = z.device
-            z = z.to(device)
             md_k = self._calc_gaussian_scores(z, layer_idx)
-            z = z.to(org_device)
 
             score = -torch.max(md_k, dim=1).values
             scores[:, layer_idx] = self.alpha[layer_idx] * score
@@ -238,8 +235,8 @@ class MultiMahalanobis(StructuredDetector):
 
     def predict(self, x: Tensor) -> Tensor:
         """
-        :param x: input batch of shape :math:`B \\times C \\times H \\times W`.
-            Every layer must output 4-dimensional feature maps.
+        :param x: input batch of shape :math:`B \\times C \\times H \\times W`, sent to the
+            device of ``model``. Every layer must output 4-dimensional feature maps.
         :return: outlier scores of shape :math:`B`
         :raises ModelNotSetException: if ``model`` is empty
         :raises RequiresFittingException: if the detector was not fitted
@@ -250,19 +247,10 @@ class MultiMahalanobis(StructuredDetector):
         if not getattr(self, "_whitening", None):
             raise RequiresFittingException
 
-        device = self.device or x.device
-        x = x.to(device)
-        zs = []
-
-        for layer_idx in range(len(self.model)):
-            # NOTE: This could be done more efficiently
-            model = Sequential(*self.model[: layer_idx + 1])
-            z = model(x)
-            # TODO: use mean over feature planes?
-            z = z.mean(dim=(2, 3)).view(z.shape[0], -1)
-            zs.append(z)
-
-        return self.predict_structured(zs, device=device)
+        with torch.no_grad():
+            zs = self._call_producer(x, call=self._pooled_features)
+        self._check_device(("model", zs), produced=True)
+        return self.predict_structured(zs)
 
     @property
     def n_classes(self):

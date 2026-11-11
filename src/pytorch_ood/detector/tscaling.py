@@ -11,7 +11,7 @@ import logging
 from typing import Optional
 
 import torch.nn
-from torch import Tensor, tensor
+from torch import Tensor
 from torch.nn import Module
 from torch.nn.functional import log_softmax, nll_loss
 from torch.optim import LBFGS
@@ -61,7 +61,7 @@ class TemperatureScaling(MaxSoftmax):
             ``fit_logits(...)`` and ``predict_logits(...)`` directly.
         """
         super(TemperatureScaling, self).__init__(model=model)
-        self.t = torch.nn.Parameter(tensor(1.0))
+        self.t = 1.0  # a Parameter on the device of the logits after fit
         self._is_fitted = False
 
     def predict(self, x: Tensor) -> Tensor:
@@ -93,9 +93,8 @@ class TemperatureScaling(MaxSoftmax):
         :return: self
         :raise ValueError: if there are no ID samples
         """
-        device = self.t.device
-        logits = logits.detach().to(device)
-        labels = labels.to(device)
+        device = logits.device
+        logits = logits.detach()
 
         # optimize log T, which keeps T positive; the strong Wolfe line search makes the step size
         # adaptive, so the optimum is reached for temperatures far from 1
@@ -109,8 +108,7 @@ class TemperatureScaling(MaxSoftmax):
             return loss
 
         optimizer.step(closure)
-        with torch.no_grad():
-            self.t.copy_(log_t.exp())
+        self.t = torch.nn.Parameter(log_t.detach().exp(), requires_grad=False)
         log.info(f"Optimal temperature: {self.t.item():.3f}")
         self._is_fitted = True
         return self

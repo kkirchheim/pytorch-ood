@@ -7,7 +7,7 @@
 
 """
 
-from typing import Callable, Optional, Union
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor
@@ -40,10 +40,12 @@ class KNN(FeaturesDetector):
 
     The neighbors are found by ``search``, by default an exact search with
     :class:`TorchNearestNeighbors <pytorch_ood.utils.TorchNearestNeighbors>`. That search keeps
-    the features of the :math:`N` fitted samples in memory (:math:`N \\times D` values) on the
-    detector's device, and :meth:`to` moves them. For a fitted set too large for the GPU, pin it
-    to the CPU with ``search=TorchNearestNeighbors(device="cpu")``; the search then runs on the
-    CPU.
+    the features of the :math:`N` fitted samples in memory (:math:`N \\times D` values):
+    :meth:`fit` places them on the device of the encoder's output, :meth:`fit_features` keeps
+    them where the given features are, and :meth:`to` moves them. Queries may be on any device;
+    the scores are returned on the device of the queries. For a fitted set too large for the
+    GPU, pin the search to the CPU with ``search=TorchNearestNeighbors(device="cpu")``; it then
+    runs on the CPU.
 
     The original paper found that using contrastive pre-training could increase the performance.
 
@@ -74,6 +76,9 @@ class KNN(FeaturesDetector):
     )
 
     requires_fit = True
+    # the search stores the fitted set: fit(loader) hands it on from the CPU, and the search is
+    # moved to the device of the encoder's output afterwards
+    _fit_accepts_any_device = True
 
     # matches the ``K`` sweep used by OpenOOD
     #: Default search space for :class:`pytorch_ood.utils.GridSearch`.
@@ -138,7 +143,8 @@ class KNN(FeaturesDetector):
 
     def fit_features(self, z: Tensor, labels: Tensor) -> Self:
         """
-        Fits the nearest-neighbor search. Ignores OOD inputs.
+        Fits the nearest-neighbor search. Ignores OOD inputs. The features may be on any device;
+        an unpinned search keeps them there.
 
         :param z: features of shape :math:`N \\times D`
         :param labels: labels for features, shape :math:`N`
@@ -149,26 +155,13 @@ class KNN(FeaturesDetector):
         _check_k(self.k, len(labels), "ID samples")
 
         self.search.fit(self._prepare(z.detach()))
-        # an unpinned backend follows the detector, like its other state
-        device = self.device
-        if device is not None:
-            self.search.to(device)
         self._is_fitted = True
 
         return self
 
-    def to(self, device: Union[str, torch.device]) -> Self:
-        """
-        Move the detector's state to ``device``, including the fitted features of ``search``
-        unless the search is pinned to a device.
-
-        :param device: target device, e.g. ``"cuda:0"`` or a :class:`torch.device`
-        :return: self
-        """
-        super().to(device)
-        # in place; the return value is not needed
+    def _components_to(self, device: torch.device) -> None:
+        # in place; a pinned search ignores it
         self.search.to(device)
-        return self
 
     def _prepare(self, z: Tensor) -> Tensor:
         if not self.normalize:

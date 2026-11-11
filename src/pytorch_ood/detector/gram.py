@@ -17,6 +17,7 @@ from torch.nn import Module
 from torch.utils.data import DataLoader
 from typing_extensions import Self
 
+from .. import _device
 from ..api import (
     DetectorInfo,
     ModelNotSetException,
@@ -68,6 +69,8 @@ class Gram(StructuredDetector):
     )
 
     requires_fit = True
+    _producer_name = "feature_layers"
+    _head_names = ("head",)
 
     #: fraction of the fitting data (per class) held out to estimate the expected deviation
     validation_fraction = 0.1
@@ -163,11 +166,10 @@ class Gram(StructuredDetector):
 
         The held-out split is random but drawn with a fixed seed, so fitting again on the same data
         gives the same detector. If a class has fewer than 10 samples, no data is held out for it.
+        The statistics are collected on the CPU and placed on the device of the logits.
         """
         if self.head is None:
             raise ModelNotSetException
-
-        device = self._fit_device()
 
         num_poles = len(self.num_poles_list)
 
@@ -177,9 +179,15 @@ class Gram(StructuredDetector):
             for _ in range(self.num_classes)
         ]
 
+        fit_device = None
         with torch.no_grad():
             for n, (x, y) in enumerate(_id_batches(data_loader)):
-                _, feature_list = self._create_feature_list(x.to(device))
+                logits, feature_list = self._call_producer(x, call=self._create_feature_list)
+                if fit_device is None:
+                    fit_device = logits.device
+                    _device.check_fit_device(self, fit_device)
+                # the statistics are collected on the CPU, so the labels that index them, too
+                y = y.cpu()
 
                 for layer_idx in range(self.num_layer):
                     for pole_idx, p in enumerate(self.num_poles_list):
@@ -241,16 +249,18 @@ class Gram(StructuredDetector):
                     expected = mean_dev
             norms.append(expected)
 
-        self.feature_min = feature_min
-        self.feature_max = feature_max
-        self.layer_norm = torch.stack(norms)
+        # reduced on the CPU; the results go to the device the detector computes on
+        self.feature_min = _device.place(feature_min, fit_device)
+        self.feature_max = _device.place(feature_max, fit_device)
+        self.layer_norm = torch.stack(norms).to(fit_device)
         return self
 
     def predict(self, x: Tensor) -> Tensor:
         """
         Calculate deviation for inputs
 
-        :param x: input tensor, will be passed through model
+        :param x: input tensor, sent to the device of the first of the ``feature_layers`` and
+            passed through them and ``head``
         :return: Gram based deviations of shape :math:`B`
         :raises ModelNotSetException: if ``head`` is ``None``
         :raises RequiresFittingException: if the detector was not fitted
@@ -261,23 +271,20 @@ class Gram(StructuredDetector):
         if self.feature_min is None:
             raise RequiresFittingException
 
-        device = self.device or x.device
-        x = x.to(device)
-        logits, feature_list = self._create_feature_list(x)
-
+        logits, feature_list = self._call_producer(x, call=self._create_feature_list)
+        self._check_device(("feature_list", feature_list), ("logits", logits), produced=True)
         return self._score(logits, feature_list)
 
     def predict_structured(self, logits: Tensor, feature_list: List[Tensor]) -> Tensor:
         """
-        :param logits: logits given by your model, shape :math:`B \\times C`
+        :param logits: logits given by your model, shape :math:`B \\times C`, on the detector's
+            device
         :param feature_list: list of features extracted from the model, one tensor of shape
-            :math:`B \\times C_l \\times \\ldots` for each entry of ``feature_layers``, in the same order
+            :math:`B \\times C_l \\times \\ldots` for each entry of ``feature_layers``, in the same
+            order, on the detector's device
         :return: Gram based deviations of shape :math:`B`
         :raises RequiresFittingException: if the detector was not fitted
         """
-        device = self.device or logits.device
-        logits = logits.to(device)
-        feature_list = [f.to(device) for f in feature_list]
         return self._score(logits, feature_list)
 
     @torch.no_grad()
@@ -300,11 +307,11 @@ class Gram(StructuredDetector):
         for layer_idx in range(self.num_layer):
             layer_dev = torch.zeros(size=(logits.shape[0],), device=device)
             for pole_idx, p in enumerate(self.num_poles_list):
-                g = self._gram_vector(feature_list[layer_idx].to(device), p)
-                mins = self.feature_min[layer_idx][pole_idx].to(device)[predictions]
-                maxs = self.feature_max[layer_idx][pole_idx].to(device)[predictions]
+                g = self._gram_vector(feature_list[layer_idx], p)
+                mins = self.feature_min[layer_idx][pole_idx][predictions]
+                maxs = self.feature_max[layer_idx][pole_idx][predictions]
                 layer_dev += self._deviation(g, mins, maxs)
 
-            deviations += layer_dev / self.layer_norm[layer_idx].to(device)
+            deviations += layer_dev / self.layer_norm[layer_idx]
 
         return deviations

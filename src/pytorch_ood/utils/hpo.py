@@ -8,14 +8,14 @@
 import logging
 import math
 from itertools import product
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 
 from ..api import Detector, FeaturesDetector, GradientDetector, LogitsDetector
-from .utils import TensorBuffer, extract_features
+from .utils import TensorBuffer
 
 __all__ = ["GridSearch"]
 
@@ -23,17 +23,18 @@ log = logging.getLogger(__name__)
 
 
 @torch.no_grad()
-def _extract_all(data_loader: DataLoader, producer, device: str):
+def _extract_all(data_loader: DataLoader, detector: Detector):
     """
     Extract representations for *all* samples in a loader, keeping both ID and OOD.
 
     Unlike :func:`pytorch_ood.utils.extract_features`, OOD samples are retained,
-    so the result can be scored against ID/OOD labels.
+    so the result can be scored against ID/OOD labels. The detector sends the inputs to the
+    device of its model; the representations are collected on the CPU.
     """
     buffer = TensorBuffer(device="cpu")
     for x, y in data_loader:
-        z = producer(x.to(device))
-        z = z.view(z.shape[0], -1)
+        z = detector._call_producer(x)
+        z = z.reshape(z.shape[0], -1)
         buffer.append("z", z)
         buffer.append("y", y)
     return buffer.get("z"), buffer.get("y")
@@ -80,7 +81,10 @@ class GridSearch:
         :class:`pytorch_ood.metrics.OODMetrics`.
     :param metric_name: key to read from the metric's ``compute()`` dict. Default ``"AUROC"``.
     :param higher_is_better: whether the metric should be maximized. Default ``True``.
-    :param device: device used for extraction and scoring
+    :param device: device to move the detector and its model to with
+        :meth:`Detector.to() <pytorch_ood.api.Detector.to>` before the search. By default, the
+        detector stays where it is: inputs are sent to its model, and it is fitted on the
+        device its model returns its outputs on.
     :raises ValueError: if the search space is empty (or contains a hyperparameter without
         candidate values)
     """
@@ -94,7 +98,7 @@ class GridSearch:
         metric=None,
         metric_name: str = "AUROC",
         higher_is_better: bool = True,
-        device: str = "cpu",
+        device: Optional[Union[str, torch.device]] = None,
     ):
         self.detector = detector
         self.fit_loader = fit_loader
@@ -154,7 +158,8 @@ class GridSearch:
         :raises ValueError: if a detector that requires fitting is given no
             ``fit_loader``, or if no candidate produced a finite score.
         """
-        self.detector.to(self.device)
+        if self.device is not None:
+            self.detector.to(self.device)
 
         # Make the resolved search space authoritative so set_hyperparameters accepts its
         # keys, whether the space came from the detector or the override argument.
@@ -174,23 +179,18 @@ class GridSearch:
             and getattr(self.detector, "model", None) is not None
         )
 
-        if cached_features:
-            producer = self.detector.encoder
-        elif cached_logits:
-            producer = self.detector.model
-        else:
-            producer = None
-
-        z_train = y_train = z_val = y_val = None
-        if producer is not None:
+        # the model outputs are kept on the CPU; each candidate is fitted on the device the
+        # model returns them on, like fit(loader)
+        z_train = y_train = z_val = y_val = fit_device = None
+        if cached_features or cached_logits:
             if self.detector.requires_fit:
-                z_train, y_train = extract_features(self.fit_loader, producer, self.device)
-            z_val, y_val = _extract_all(self.val_loader, producer, self.device)
+                z_train, y_train, fit_device = self.detector._extract(self.fit_loader)
+            z_val, y_val = _extract_all(self.val_loader, self.detector)
 
         self.results_ = []
         for params in self._candidates():
             self.detector.set_hyperparameters(**params)
-            self._fit(cached_features, cached_logits, z_train, y_train)
+            self._fit(cached_features, cached_logits, z_train, y_train, fit_device)
             score = self._predict_score(cached_features, cached_logits, z_val, y_val)
             self.results_.append({"params": params, "score": score})
 
@@ -214,30 +214,41 @@ class GridSearch:
         # Leave the detector consistently configured AND fitted for the best params
         # (the last candidate evaluated is generally not the best one).
         self.detector.set_hyperparameters(**self.best_params_)
-        self._fit(cached_features, cached_logits, z_train, y_train)
+        self._fit(cached_features, cached_logits, z_train, y_train, fit_device)
         return self.best_params_
 
-    def _fit(self, cached_features, cached_logits, z_train, y_train) -> None:
-        if not self.detector.requires_fit:
+    def _fit(self, cached_features, cached_logits, z_train, y_train, fit_device) -> None:
+        detector = self.detector
+        if not detector.requires_fit:
             return
         if cached_features:
-            self.detector.fit_features(z_train, y_train)
+            detector._fit_placed(detector.fit_features, fit_device, z_train, y_train)
         elif cached_logits:
-            self.detector.fit_logits(z_train, y_train)
+            detector._fit_placed(detector.fit_logits, fit_device, z_train, y_train)
         else:
-            self.detector.fit(self.fit_loader)
+            detector.fit(self.fit_loader)
+
+    def _on_target(self, cached: Tensor) -> Tensor:
+        """
+        A cached representation where the detector scores it: on the device of the detector,
+        else on ``device``, else where it is.
+        """
+        target = self.detector.device or self.device
+        return cached if target is None else cached.to(target)
 
     def _predict_score(self, cached_features, cached_logits, z_val, y_val) -> float:
         if cached_features:
-            return self._score_or_nan(self.detector.predict_features(z_val), y_val)
+            return self._score_or_nan(
+                self.detector.predict_features(self._on_target(z_val)), y_val
+            )
 
         if cached_logits:
-            return self._score_or_nan(self.detector.predict_logits(z_val), y_val)
+            return self._score_or_nan(self.detector.predict_logits(self._on_target(z_val)), y_val)
 
         # Fallback: no caching possible, run the full pipeline per candidate.
         self.metric.reset()
         for x, y in self.val_loader:
-            scores = self.detector.predict(x.to(self.device))
+            scores = self.detector.predict(x)
             # Non-finite scores must not be scored: custom metrics may map them to a
             # spurious perfect value.
             if not torch.isfinite(scores).all():

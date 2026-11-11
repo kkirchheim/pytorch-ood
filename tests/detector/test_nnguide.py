@@ -1,8 +1,10 @@
 import pytest
 import torch
 
+from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector import NNGuide
 from pytorch_ood.utils import TorchNearestNeighbors
+from tests.helpers import requires
 
 
 def _reference_scores(head, z_train, z, k):
@@ -47,3 +49,25 @@ class TestNNGuideReference:
         torch.testing.assert_close(
             detector.predict_features(self.z), expected.predict_features(self.z)
         )
+
+    def test_head_without_a_device(self):
+        """A lambda head has no readable device: the blocks stay where the features are."""
+        labels = torch.zeros(200, dtype=torch.long)
+        expected = NNGuide(None, self.head, k=5).fit_features(self.z_train, labels)
+        detector = NNGuide(None, lambda z: self.head(z), k=5).fit_features(self.z_train, labels)
+        assert detector.device is None
+        torch.testing.assert_close(
+            detector.predict_features(self.z), expected.predict_features(self.z)
+        )
+
+
+@requires(cuda=1)
+def test_fit_features_sends_blocks_to_the_head(accelerator):
+    """CPU features with a head on the accelerator: the blocks are scored by the head where it is,
+    and the bank of an unpinned search ends there too."""
+    head = torch.nn.Linear(6, 4).to(accelerator)
+    detector = NNGuide(None, head, k=3, search=TorchNearestNeighbors(metric="inner_product"))
+    detector.fit_features(torch.randn(50, 6), torch.zeros(50, dtype=torch.long), batch_size=16)
+    assert detector.search.reference.device == accelerator
+    with pytest.raises(DeviceMismatchError, match="z is on cpu"):
+        detector.predict_features(torch.randn(4, 6))

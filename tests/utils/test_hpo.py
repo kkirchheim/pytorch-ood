@@ -8,7 +8,7 @@ from pytorch_ood.api import Detector, FeaturesDetector
 from pytorch_ood.detector import GEN, KNN, ReAct
 from pytorch_ood.metrics import AUROC, FPRAtTPR, MetricCollection
 from pytorch_ood.utils import GridSearch
-from tests.helpers import ClassificationModel
+from tests.helpers import ClassificationModel, requires
 
 
 def _make_val_dataset(seed=123):
@@ -338,3 +338,64 @@ class TestGridSearchEdgeCases:
         with pytest.raises(ValueError) as ctx:
             search.run()
         assert "NOPE" in str(ctx.value)
+
+
+# --- devices ------------------------------------------------------------------------------------
+
+
+def _knn_search(model, **kwargs) -> GridSearch:
+    g = torch.Generator().manual_seed(0)
+    fit = TensorDataset(torch.randn(60, 10, generator=g), torch.arange(60) % 3)
+    val = TensorDataset(
+        torch.cat([torch.randn(30, 10, generator=g), 4 + torch.randn(30, 10, generator=g)]),
+        torch.cat([torch.zeros(30, dtype=torch.long), -torch.ones(30, dtype=torch.long)]),
+    )
+    return GridSearch(
+        KNN(model.features),
+        DataLoader(fit, batch_size=20),
+        DataLoader(val, batch_size=20),
+        hyperparameter_space={"k": [3, 5]},
+        **kwargs,
+    )
+
+
+@requires(cuda=1)
+def test_search_leaves_detector_and_model_on_their_device(accelerator):
+    model = ClassificationModel().eval().to(accelerator)
+    search = _knn_search(model)
+
+    search.run()
+
+    assert next(model.parameters()).device == accelerator
+    assert search.detector.search.reference.device == accelerator
+    assert math.isfinite(search.best_score_)
+
+
+@requires(cuda=1)
+def test_search_moves_detector_and_model_to_the_given_device(accelerator):
+    model = ClassificationModel().eval()
+    search = _knn_search(model, device=accelerator)
+
+    search.run()
+
+    assert next(model.parameters()).device == accelerator
+    assert search.detector.search.reference.device == accelerator
+
+
+@requires(cuda=1)
+def test_search_fits_a_detector_with_state_on_the_device_of_its_model(accelerator):
+    from pytorch_ood.detector import DICE
+
+    model = ClassificationModel().eval().to(accelerator)
+    g = torch.Generator().manual_seed(0)
+    fit = TensorDataset(torch.randn(60, 10, generator=g), torch.arange(60) % 3)
+    val = TensorDataset(
+        torch.cat([torch.randn(30, 10, generator=g), 4 + torch.randn(30, 10, generator=g)]),
+        torch.cat([torch.zeros(30, dtype=torch.long), -torch.ones(30, dtype=torch.long)]),
+    )
+    head = model.classifier
+    detector = DICE(model.features, head.weight, head.bias, p=0.5)
+
+    GridSearch(detector, DataLoader(fit, batch_size=20), DataLoader(val, batch_size=20)).run()
+
+    assert detector.device == accelerator
