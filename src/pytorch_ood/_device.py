@@ -40,8 +40,6 @@ if TYPE_CHECKING:
 
 Device = Union[str, torch.device]
 
-_DOCS = "https://pytorch-ood.readthedocs.io/en/latest/info.html#devices"
-
 
 class DeviceMismatchError(RuntimeError):
     """
@@ -586,7 +584,6 @@ def explain_out_of_memory(
             "search=TorchNearestNeighbors(device='cpu')."
         )
     return type(error)(
-        f"Out of memory while {what}: the fit set has {gib:.2f} GiB. {fix} "
-        f"See the section on devices in the documentation: {_DOCS}\n"
+        f"Out of memory while {what}: the fit set has {gib:.2f} GiB. {fix}\n"
         f"Original error: {error}"
     )

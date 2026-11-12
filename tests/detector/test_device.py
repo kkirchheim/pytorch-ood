@@ -456,7 +456,7 @@ def test_out_of_memory_in_fit_gets_a_hint(fail, expected):
 
     message = str(error.value)
     assert expected in message and "TorchNearestNeighbors(device='cpu')" in message
-    assert "info.html#devices" in message and "CUDA out of memory." in message
+    assert "CUDA out of memory." in message
 
 
 # --- recognising device mismatches --------------------------------------------------------------

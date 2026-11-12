@@ -45,7 +45,7 @@ through the full model again. The available methods will depend on the base clas
 
 ``predict_*(...)`` runs under :class:`torch.no_grad`, so scores are not differentiable. Its
 arguments are not moved: tensors on another device than the detector raise
-:class:`~pytorch_ood.api.DeviceMismatchError` (see :ref:`devices`). ``fit_*(...)`` ignores OOD
+:class:`~pytorch_ood.api.DeviceMismatchError`. ``fit_*(...)`` ignores OOD
 samples (labels below zero) with a warning and raises :class:`ValueError` if no ID sample is
 left.
 
