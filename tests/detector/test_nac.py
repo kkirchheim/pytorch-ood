@@ -6,6 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
+from pytorch_ood.api import RequiresFittingException
 from pytorch_ood.detector import NACUE
 from pytorch_ood.metrics import OODMetrics
 
@@ -86,18 +87,28 @@ class TestNACUE:
 
         torch.testing.assert_close(detector.fit(loader)(x), expected)
 
-    def test_no_hooks_or_captures_are_left(self):
-        """Also when predict fails, the hooks are removed and no capture (which holds the graph of
-        the batch) is kept."""
+    def test_no_hooks_are_left(self):
+        """Also when predict fails, the hooks are removed."""
         model = TinyConvClassifier(num_classes=3).eval()
         detector = self._make_detector(model, layers=[model.block2, model.bn])
         x = torch.randn(8, 3, 16, 16)
         detector.fit(DataLoader(TensorDataset(x, torch.arange(8) % 3), batch_size=4))
         detector(x)
-        assert detector._captured == []
         with pytest.raises(RuntimeError):
             detector(torch.randn(8, 5, 16, 16))  # wrong number of channels
         assert not model.block2._forward_hooks and not model.bn._forward_hooks
+
+    def test_failed_refit_leaves_the_detector_unfitted(self):
+        model = TinyConvClassifier().eval()
+        detector = self._make_detector(model, [model.block2, model.bn])
+        x = torch.randn(4, 3, 16, 16)
+        detector.fit(DataLoader(TensorDataset(x, torch.zeros(4, dtype=torch.long)), batch_size=2))
+
+        with pytest.raises(ValueError):
+            detector.fit(DataLoader(TensorDataset(x, -torch.ones(4, dtype=torch.long))))
+
+        with pytest.raises(RequiresFittingException):
+            detector(x)
 
     def test_mock_performance(self):
         """

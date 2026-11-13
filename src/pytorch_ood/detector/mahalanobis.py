@@ -284,9 +284,9 @@ class MahalanobisODIN(GradientDetector):
                 # half the squared distance to the closest center, ||f L - mu_k L||^2 / 2
                 whitened = features @ whitening - whitened_mu.index_select(0, sample_pred)
                 loss = torch.mean(0.5 * whitened.square().sum(dim=1))
-                # not loss.backward(): that would leave .grad on the parameters of the encoder
-                (grad,) = torch.autograd.grad(loss, x)
-                gradient = torch.sign(grad)
+                # only the input gradient, so that the parameters of the encoder collect no gradients
+                (gradient,) = torch.autograd.grad(loss, x)
+                gradient = torch.sign(gradient)
 
         if self.norm_std:
             for i, std in enumerate(self.norm_std):

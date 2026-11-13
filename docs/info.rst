@@ -72,3 +72,31 @@ samples (also called *known* data) are assigned target class labels greater
 than or equal to zero (:math:`>= 0`). Out-of-distribution
 data samples (also called *unknown* data), whether available during training or not, are
 assigned target values less than zero (:math:`< 0`).
+We aim to make usage user-friendly.
+Sometimes, this comes at the price of performance.
+
+In some cases, we might, for example, move tensors from one device to another so that computations
+do not throw exceptions because of a device mismatch. While letting users manage tensor device placement on their own could lead to
+better performance, it would place more burden on them.
+=======
+
+
+4) Model Mode is the User's Responsibility
+==========================================
+
+Detectors use a model in the training or evaluation mode it is given and do not switch it.
+Call ``model.eval()`` before fitting or scoring, unless you want the behavior of training mode:
+in training mode, layers such as batch normalization update their statistics with every forward pass,
+and dropout makes scores random.
+:meth:`Benchmark.evaluate <pytorch_ood.benchmark.Benchmark.evaluate>` warns if the model is in training mode.
+
+For a model in evaluation mode, fitting and scoring do not change its parameters, buffers, gradients or mode,
+apart from moving it to a device you ask for.
+The exception is :class:`MCD <pytorch_ood.detector.MCD>`, which switches dropout on because sampling with
+dropout is the method itself, and restores the mode of every module afterwards.
+Its documentation describes how it treats batch normalization.
+
+:class:`GradNorm <pytorch_ood.detector.GradNorm>` and
+:class:`GradUncertainty <pytorch_ood.detector.GradUncertainty>` cannot work with a model in training mode.
+They raise :class:`ModelModeException <pytorch_ood.api.ModelModeException>` if the model or one of its
+submodules is in training mode.
