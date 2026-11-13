@@ -6,13 +6,11 @@
 
 """
 
-import warnings
-from typing import Callable, Optional, Union
+from typing import Callable, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-from torch.utils.data import DataLoader
 from typing_extensions import Self
 
 from ..api import (
@@ -116,29 +114,6 @@ class NNGuide(FeaturesDetector):
         #: The nearest-neighbor search, fitted with the energy-scaled bank of the ID samples.
         self.search = search
         self._is_fitted = False
-
-    def fit(
-        self, data_loader: DataLoader, device: Optional[Union[str, torch.device]] = None
-    ) -> Self:
-        """
-        Extract features of the ID samples in a loader with the encoder and build the bank
-        with ``fit_features(...)``.
-
-        :param data_loader: loader yielding batches ``(x, y)``; OOD samples are ignored
-        :param device: deprecated and ignored. Inputs are sent to the device of the encoder;
-            move the detector with :meth:`to` instead.
-        :return: the fitted detector
-        :raises ModelNotSetException: if the detector has no encoder
-        :raises ValueError: if the loader contains no ID samples
-        """
-        if device is not None:
-            warnings.warn(
-                "NNGuide.fit(device=...) has no effect and will be removed: inputs are sent to "
-                "the device of the encoder. Move the detector with detector.to(device).",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        return super().fit(data_loader)
 
     def fit_features(self, z: Tensor, labels: Tensor, batch_size: int = 4096) -> Self:
         """

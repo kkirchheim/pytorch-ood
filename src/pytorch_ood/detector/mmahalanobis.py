@@ -7,8 +7,7 @@
 """
 
 import logging
-import warnings
-from typing import List, Optional, Union
+from typing import List, Optional
 
 import torch
 from torch import Tensor
@@ -208,26 +207,15 @@ class MultiMahalanobis(StructuredDetector):
         )
 
     @torch.no_grad()
-    def predict_structured(
-        self, zs: List[Tensor], device: Optional[Union[str, torch.device]] = None
-    ) -> Tensor:
+    def predict_structured(self, zs: List[Tensor]) -> Tensor:
         """
         Calculates the weighted sum of the per-layer Mahalanobis scores directly on features.
 
         :param zs: per-layer features, each of shape :math:`B \\times D_i` or
             :math:`B \\times C_i \\times H \\times W`, on the detector's device
-        :param device: deprecated and ignored. The features have to be on the device of the
-            detector.
         :return: outlier scores of shape :math:`B`
         :raises RequiresFittingException: if the detector was not fitted
         """
-        if device is not None:
-            warnings.warn(
-                "MultiMahalanobis.predict_structured(device=...) has no effect and will be "
-                "removed: pass the features on the device of the detector.",
-                DeprecationWarning,
-                stacklevel=3,  # called through the wrapper that checks devices
-            )
         # scoring needs the whitening computed by fit: mu/precision set by hand do not suffice, and
         # objects pickled before it existed lack the attribute
         if not getattr(self, "_whitening", None):

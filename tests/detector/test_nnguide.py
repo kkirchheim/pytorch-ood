@@ -89,18 +89,3 @@ def test_fit_features_sends_blocks_to_the_head(accelerator):
     assert detector.search.reference.device == accelerator
     with pytest.raises(DeviceMismatchError, match="z is on cpu"):
         detector.predict_features(torch.randn(4, 6))
-
-
-def test_device_argument_of_fit_is_deprecated():
-    g = torch.Generator().manual_seed(0)
-    model = ClassificationModel().eval()
-    loader = DataLoader(
-        TensorDataset(torch.randn(40, 10, generator=g), torch.arange(40) % 3), batch_size=20
-    )
-    x = torch.randn(8, 10, generator=g)
-    expected = NNGuide(model.features, model.classifier, k=3).fit(loader)(x)
-
-    with pytest.warns(DeprecationWarning, match="device"):
-        detector = NNGuide(model.features, model.classifier, k=3).fit(loader, device="cpu")
-
-    torch.testing.assert_close(detector(x), expected)
