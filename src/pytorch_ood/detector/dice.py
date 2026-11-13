@@ -98,10 +98,7 @@ class DICE(FeaturesDetector):
         if self.masked_w is None:
             raise RequiresFittingException()
 
-        vote = x[:, None, :] * self.masked_w
-        output = vote.sum(2) + self.bias
-        score = self.detector(output)
-        return score
+        return self.detector(x @ self.masked_w.T + self.bias)
 
     def fit_features(self, z: Tensor, y: Tensor) -> Self:
         """
