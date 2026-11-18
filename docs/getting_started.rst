@@ -4,7 +4,7 @@ Getting Started
 
 Setting up Environment
 ------------------------
-pytorch-ood runs on Python 3.8 or newer and PyTorch 1.13 or newer. Install PyTorch first, with the
+pytorch-ood runs on Python 3.8 or newer and any recent PyTorch. Install PyTorch first, with the
 command for your platform and CUDA version from the
 `PyTorch installation guide <https://pytorch.org/get-started/locally/>`__, for example in a fresh
 virtual environment or conda environment.
