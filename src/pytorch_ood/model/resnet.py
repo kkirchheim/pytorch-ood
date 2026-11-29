@@ -26,15 +26,12 @@ def _check_num_classes(
 
 class ResNet18(ResNet):
     """
-    ``torchvision.models.resnet18``, extended with the representation interface
-    :class:`WideResNet <pytorch_ood.model.WideResNet>` exposes (``features``,
-    ``feature_maps``, ``forward_feature_maps``), for detectors that need pooled
+    ``torchvision.models.resnet18``, extended with ``features``,
+    ``feature_maps``, ``forward_feature_maps``, for detectors that need pooled
     features or spatial feature maps rather than just logits.
 
-    Built by subclassing ``torchvision.models.resnet.ResNet`` directly with the same
-    ``block``/``layers`` arguments ``torchvision.models.resnet18()`` uses internally,
-    so the module tree -- and therefore the ``state_dict`` keys -- is identical to
-    plain ``torchvision.models.resnet18``. Existing checkpoints load unchanged.
+    Built by subclassing ``torchvision.models.resnet.ResNet``.
+    Existing checkpoints load unchanged.
 
     :see Paper: `CVPR <https://arxiv.org/abs/1512.03385>`__
     """
@@ -48,9 +45,7 @@ class ResNet18(ResNet):
     ):
         """
         :param num_classes: number of classes
-        :param weights: torchvision weights to load, as for ``torchvision.models.resnet18``:
-            a ``ResNet18_Weights`` member or its name (e.g. ``"DEFAULT"``). Downloaded to the
-            torch hub cache on first use. ``None`` gives a randomly initialized model.
+        :param weights: torchvision weights to load. ``None`` gives a randomly initialized model.
         :param progress: show a progress bar while downloading the weights
         :param kwargs: further arguments forwarded to ``torchvision.models.ResNet``
         :raises ValueError: if ``num_classes`` differs from the number of classes of ``weights``
@@ -105,8 +100,12 @@ class ResNet18(ResNet):
 
 class ResNet50(ResNet):
     """
-    ``torchvision.models.resnet50``, extended with the same representation interface
-    as :class:`ResNet18`.
+    ``torchvision.models.resnet50``, extended with ``features``,
+    ``feature_maps``, ``forward_feature_maps``, for detectors that need pooled
+    features or spatial feature maps rather than just logits.
+
+    Built by subclassing ``torchvision.models.resnet.ResNet``.
+    Existing checkpoints load unchanged.
 
     :see Paper: `CVPR <https://arxiv.org/abs/1512.03385>`__
     """
@@ -120,9 +119,7 @@ class ResNet50(ResNet):
     ):
         """
         :param num_classes: number of classes
-        :param weights: torchvision weights to load, as for ``torchvision.models.resnet50``:
-            a ``ResNet50_Weights`` member or its name (e.g. ``"DEFAULT"``). Downloaded to the
-            torch hub cache on first use. ``None`` gives a randomly initialized model.
+        :param weights: torchvision weights to load. ``None`` gives a randomly initialized model.
         :param progress: show a progress bar while downloading the weights
         :param kwargs: further arguments forwarded to ``torchvision.models.ResNet``
         :raises ValueError: if ``num_classes`` differs from the number of classes of ``weights``
