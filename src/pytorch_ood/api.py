@@ -320,7 +320,8 @@ class Detector(ABC):
     **Devices.** A detector computes on one device, see :attr:`device`. Representations passed
     to ``predict_<kind>`` and ``fit_<kind>`` have to be on it, otherwise
     :class:`DeviceMismatchError` is raised; raw inputs are sent to the model. :meth:`to` moves
-    a detector.
+    a detector. A tensor that a subclass stores in an attribute counts for the device, except
+    the model, which only decides where raw inputs are sent.
     """
 
     requires_fit = False  #: Whether ``fit(...)`` must be called before scoring.
