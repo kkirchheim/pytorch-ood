@@ -261,7 +261,8 @@ def test_representation_on_another_device_raises_and_nothing_is_moved():
 
     message = str(error.value)
     assert "z is on meta" in message and "mu: cpu" in message
-    assert "z.to('cpu')" in message and "detector.to('meta') (this also moves" in message
+    # the detector holds an encoder: moving it would move the user's model, so it is not offered
+    assert "z.to('cpu')" in message and "detector.to(" not in message
     assert detector.mu.device == CPU
 
 
@@ -317,6 +318,7 @@ def test_fit_raises_if_the_detector_is_elsewhere_than_the_model(accelerator):
         detector.fit(loader())
 
     assert "weight: cpu" in str(e.value) and f"detector.to('{accelerator}')" in str(e.value)
+    assert "a later fit creates" in str(e.value)
     assert detector.to(accelerator).fit(loader()).device == accelerator
 
 
@@ -355,7 +357,7 @@ def test_device_error_in_a_model_call_says_where_the_inputs_were_sent(own_code):
     message = str(error.value)
     assert "stayed on cpu: no device could be read from `encoder`" in message
     # code of the detector may cause the mismatch itself, so the fix is not named there
-    assert ("move the inputs or the model yourself" in message) != own_code
+    assert ("lambda x: model(x.to(device))" in message) != own_code
     assert isinstance(error.value.__cause__, RuntimeError)
 
 
@@ -372,6 +374,7 @@ def test_out_of_memory_in_fit_gets_a_hint():
     message = str(error.value)
     assert "call _raise_out_of_memory with CPU tensors" in message
     assert "TorchNearestNeighbors(device='cpu')" in message
+    assert "build it from CPU weights" in message
     assert "CUDA out of memory." in message
 
 
@@ -426,5 +429,5 @@ def test_mismatch_with_a_head_that_cannot_be_checked_is_explained(accelerator):
     with pytest.raises(DeviceMismatchError, match="`head`, whose device cannot be read") as error:
         detector.predict_features(torch.randn(2, 3))
 
-    assert "z on cpu" in str(error.value)
+    assert "z on cpu" in str(error.value) and "device=" in str(error.value)
     assert detector.predict_features(torch.randn(2, 3, device=accelerator)).device == accelerator

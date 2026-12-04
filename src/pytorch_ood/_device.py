@@ -45,7 +45,7 @@ class DeviceMismatchError(RuntimeError):
     """
     Raised when tensors that a detector computes with are on different devices: its own state and
     its head, a representation and the detector, or labels and a representation. The message
-    names the devices and how to fix it, usually ``detector.to(device)``.
+    names the devices and how to fix it.
     """
 
     # documented and re-exported there; also what tracebacks and pickle name
@@ -276,17 +276,38 @@ def _mismatch(
         return (
             f"The output of `{produced_by}` is on {tensor.device}, but {cls} computes on "
             f"{device}, the device of:\n{_describe(state)}\n"
-            f"Move the detector to the model with detector.to({str(tensor.device)!r})."
+            f"{_move_to_model(tensor.device)}"
         )
-    producer, heads = _declared(detector)
-    holds_callables = any(getattr(detector, n, None) is not None for n in (producer, *heads) if n)
-    also = " (this also moves the model and head you gave it)" if holds_callables else ""
+    if _holds_callables(detector):
+        # detector.to() would move the user's model or head along with it
+        return (
+            f"{name} is on {tensor.device}, but {cls} computes on {device}, the device of:\n"
+            f"{_describe(state)}\n"
+            f"Move {name} with {name}.to({str(device)!r})."
+        )
     return (
         f"{name} is on {tensor.device}, but {cls} computes on {device}, the device of:\n"
         f"{_describe(state)}\n"
         f"Move {name} with {name}.to({str(device)!r}), or move the detector with "
-        f"detector.to({str(tensor.device)!r}){also}."
+        f"detector.to({str(tensor.device)!r})."
     )
+
+
+def _move_to_model(device: torch.device) -> str:
+    """The fix for a detector that is elsewhere than the output of its model."""
+    return (
+        f"Move the detector to the model with detector.to({str(device)!r}). to() moves only what "
+        "the detector holds when it is called; state that a later fit creates is placed where "
+        "the fit data is."
+    )
+
+
+def _holds_callables(detector: "Detector") -> bool:
+    """Whether the detector, or a detector nested in it, holds a producer or a head."""
+    producer, heads = _declared(detector)
+    if any(getattr(detector, n, None) is not None for n in (producer, *heads) if n):
+        return True
+    return any(_is_detector(v) and _holds_callables(v) for v in vars(detector).values())
 
 
 # -- raw inputs -----------------------------------------------------------------------------
@@ -396,7 +417,10 @@ def explain_call_error(
     if not own_code:
         message = (
             f"Calling `{name}` of {cls} failed with a device mismatch. The inputs {where}. "
-            f"If `{name}` computes elsewhere, move the inputs or the model yourself."
+            f"If `{name}` computes on another device, pass a module, a bound method or a "
+            "functools.partial of those, so that the inputs are sent to its device, or move the "
+            "inputs inside the callable, e.g. `lambda x: model(x.to(device))`. A module has to "
+            "be on one device."
         )
     else:
         message = (
@@ -430,7 +454,9 @@ def explain_head_error(
     return DeviceMismatchError(
         f"A device mismatch occurred while {type(detector).__name__} computed with {names}, "
         f"whose device cannot be read (a lambda or plain function), so the arguments could not "
-        f"be checked: {where}. Pass them on the device {names} computes on.\n"
+        f"be checked: {where}. Put them on the device {names} computes on (Benchmark.evaluate "
+        f"places them on `device=` if the detector has no device of its own), or give {names} as a module, a bound method or a "
+        "functools.partial of those, so that its device can be read.\n"
         f"Original error: {error}"
     )
 
@@ -458,7 +484,7 @@ def check_fit_device(
         raise DeviceMismatchError(
             f"The output of `{name}` is on {fit_device}, but {type(detector).__name__} computes "
             f"on {device}, the device of:\n{_describe(state)}\n"
-            f"Move the detector to the model with detector.to({str(fit_device)!r})."
+            f"{_move_to_model(fit_device)}"
         )
 
 
@@ -567,10 +593,12 @@ def explain_out_of_memory(
     gib = _nbytes(the_set) / 2**30
     what = f"fitting {cls} on {device}"
     fix = (
-        "A detector is fitted on the device of its model. To fit on the CPU, extract the "
-        f"representations yourself, call {method} with CPU tensors on a detector that is on "
-        f"the CPU, and move it with detector.to({str(device)!r}) afterwards. A "
-        "nearest-neighbor search (KNN, NNGuide) can be kept on the CPU with "
+        "A detector is fitted where the model returns its output (fit(loader)), or where the "
+        f"representation you pass is ({method}). To fit on the CPU, extract the "
+        f"representations yourself, call {method} with CPU tensors on a detector that holds "
+        "nothing on the GPU (for ViM or DICE, build it from CPU weights; detector.to('cpu') "
+        f"would also move your model), and move it with detector.to({str(device)!r}) "
+        "afterwards. A nearest-neighbor search (KNN, NNGuide) can be kept on the CPU with "
         "search=TorchNearestNeighbors(device='cpu')."
     )
     return type(error)(
