@@ -596,13 +596,12 @@ def extract_features(
         to its ``fit_features`` or ``fit_logits``.
     :raises ValueError: if the loader contains no ID samples (labels :math:`\\geq 0`)
     """
-    # TODO: add option to buffer to GPU
     buffer = TensorBuffer()
 
     with torch.no_grad():
         for x, y in _id_batches(data_loader):
             z = model(x.to(device))
-            buffer.append("embedding", z.view(len(z), -1))  # flatten
+            buffer.append("embedding", z.reshape(len(z), -1))  # flatten
             buffer.append("label", y.to(device))
 
     z = buffer.get("embedding")
