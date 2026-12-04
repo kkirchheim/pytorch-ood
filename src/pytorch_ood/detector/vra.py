@@ -70,8 +70,6 @@ class VRA(FeatureMapsDetector):
 
     requires_fit = True
     _head_names = ("head",)
-    #: the fit set stays on the CPU: the quantiles are computed with NumPy
-    _fit_accepts_any_device = True
 
     #: grid explored by :class:`pytorch_ood.utils.GridSearch`, with fractions in :math:`[0, 1]`
     # This matches the sweep used by the OpenOOD reference implementation
@@ -137,22 +135,27 @@ class VRA(FeatureMapsDetector):
         :return: self
         :raise ValueError: if there are no ID samples
         """
-        # the set may be large, so it is not moved: the thresholds are created on its device
-        # and the library moves them to the device of the head afterwards
+        self._fit_thresholds(z, z.device)
+        return self
+
+    def _fit_thresholds(self, z: Tensor, device: torch.device) -> None:
+        """
+        The quantiles are computed with NumPy, so ``z`` may be on the CPU; the thresholds are
+        created on ``device``.
+        """
         z_np = z.detach().cpu().numpy()
 
         lower = torch.as_tensor(
-            np.quantile(z_np, self.lower_percentile, axis=0), device=z.device, dtype=torch.float32
+            np.quantile(z_np, self.lower_percentile, axis=0), device=device, dtype=torch.float32
         )
         upper = torch.as_tensor(
-            np.quantile(z_np, self.upper_percentile, axis=0), device=z.device, dtype=torch.float32
+            np.quantile(z_np, self.upper_percentile, axis=0), device=device, dtype=torch.float32
         )
         self._lower_threshold = lower
         self._upper_threshold = upper
 
         log.info(f"Lower threshold range: [{lower.min():.2f}, {lower.max():.2f}]")
         log.info(f"Upper threshold range: [{upper.min():.2f}, {upper.max():.2f}]")
-        return self
 
     def fit(self, data_loader: DataLoader) -> Self:
         """
@@ -174,8 +177,9 @@ class VRA(FeatureMapsDetector):
         # thresholds computed by fit_feature_maps require the spatial (N, C, H, W)
         # shape to be preserved, since predict_feature_maps() clips un-flattened
         # feature maps of that same shape.
-        z, y, fit_device = self._extract(data_loader, flatten=False)
-        self._fit_placed(self.fit_feature_maps, fit_device, z, y)
+        z, _, fit_device = self._extract(data_loader, flatten=False)
+        # the set stays on the CPU; the thresholds are created where the maps were produced
+        self._fit_thresholds(z, fit_device)
         return self
 
     def _clip(self, z: Tensor) -> Tensor:

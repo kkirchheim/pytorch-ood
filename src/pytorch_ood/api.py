@@ -261,8 +261,6 @@ def _wrap_fit_method(cls: type, name: str) -> None:
 
     - it raises :class:`DeviceMismatchError` if the representation is not on the detector's
       device, or the labels are not on the device of the representation. Nothing is moved.
-      Classes with ``_fit_accepts_any_device`` take the representation on any device; their
-      state is moved afterwards, see ``_device.fit_target``.
     - it receives only the ID rows of both, unless the detector sets ``_fit_uses_ood``. Warns if
       rows were dropped and raises :class:`ValueError` if no ID row is left.
 
@@ -287,15 +285,9 @@ def _wrap_fit_method(cls: type, name: str) -> None:
     def wrapped(self, *args, **kwargs):
         bound = signature.bind(self, *args, **kwargs)
         y = bound.arguments.get(labels)
-        flagged = self._fit_accepts_any_device
         _device.check_device(
-            self,
-            [(representation, bound.arguments[representation])],
-            labels=(labels, y),
-            against_detector=not flagged,
+            self, [(representation, bound.arguments[representation])], labels=(labels, y)
         )
-        # read before the fit, which may replace the state it is read from
-        target = _device.fit_target(self) if flagged else None
         if not self._fit_uses_ood and isinstance(y, Tensor):
             from .utils.utils import _id_rows_for_fit
 
@@ -311,8 +303,6 @@ def _wrap_fit_method(cls: type, name: str) -> None:
             if explained is None:
                 raise
             raise explained from error
-        if flagged:
-            self._move_fitted(target, name, (bound.arguments[representation],))
         return result
 
     setattr(cls, name, wrapped)
@@ -366,11 +356,6 @@ class Detector(ABC):
     #: Marks detectors for the device module, which cannot import this class.
     _is_detector: ClassVar[bool] = True
 
-    #: Whether ``fit_<kind>`` takes its data on any device, because it streams it or computes
-    #: in NumPy and the whole set must not be placed on the GPU. ``fit(loader)`` then hands
-    #: the set on from the CPU, and the fitted state is moved afterwards.
-    _fit_accepts_any_device: ClassVar[bool] = False
-
     def _require_producer(self) -> Callable[[Tensor], Tensor]:
         """
         The producer (see ``_producer_name``).
@@ -416,22 +401,12 @@ class Detector(ABC):
         The *fit device*: the device of ``output``, what the producer returned for the first
         batch of a fit loader (a tensor, or a list or tuple of tensors).
 
-        :raises DeviceMismatchError: if the detector has a device and it is not the fit device,
-            unless the class sets ``_fit_accepts_any_device``. ``fit`` does not move existing
-            state.
+        :raises DeviceMismatchError: if the detector has a device and it is not the fit device.
+            ``fit`` does not move existing state.
         """
         fit_device = _device.first_tensor(output).device
-        if not self._fit_accepts_any_device:
-            _device.check_fit_device(self, fit_device)
+        _device.check_fit_device(self, fit_device)
         return fit_device
-
-    def _fit_target(self) -> Optional[torch.device]:
-        """
-        Where a fit that takes its data on any device puts its results: the device of the
-        heads, else the device raw inputs are sent to, else ``None``. Such a fit sends the
-        blocks it feeds to a head there.
-        """
-        return _device.fit_target(self)
 
     def _scoring_device(self, device: Optional[_device.Device]) -> Optional[torch.device]:
         """
@@ -454,24 +429,9 @@ class Detector(ABC):
     def _components_to(self, device: torch.device) -> None:
         """
         Forward ``device`` to components that place their own data, such as a nearest-neighbor
-        search. Called by :meth:`to` and after a fit that takes its data on any device. Does
-        nothing by default.
+        search. Called by :meth:`to`, and by a detector's own ``fit`` that collects its data on
+        the CPU. Does nothing by default.
         """
-
-    def _move_fitted(self, device: Optional[torch.device], method: str, the_set) -> None:
-        """
-        Move the detector's own state and its components to ``device``, if it is given, after
-        a fit that takes its data on any device. An out-of-memory error is raised with a hint.
-        """
-        if device is None:
-            return
-        try:
-            _device.move_own_state(self, device)
-            self._components_to(device)
-        except torch.cuda.OutOfMemoryError as error:
-            raise _device.explain_out_of_memory(
-                self, device, the_set, error, method, moving=True
-            ) from error
 
     def _extract(
         self, data_loader: DataLoader, call: Optional[Callable] = None, flatten: bool = True
@@ -500,18 +460,8 @@ class Detector(ABC):
         """
         Place ``the_set`` (tensors, or lists of tensors) on ``fit_device`` and call ``fit``
         with it. An out-of-memory error is raised with a hint on fitting large sets.
-
-        Classes with ``_fit_accepts_any_device`` get the set as it is, and their results are
-        moved afterwards to ``_device.fit_target``.
         """
         method = getattr(fit, "__name__", "fit_<kind>")
-        if self._fit_accepts_any_device:
-            # read before the fit, which may replace the state the target is read from
-            target = _device.fit_target(self, fit_device)
-            fit(*the_set)
-            # a wrapped fit_<kind> has moved its results already; then nothing is left to move
-            self._move_fitted(target, method, the_set)
-            return
         try:
             fit(*(_device.place(value, fit_device) for value in the_set))
         except torch.cuda.OutOfMemoryError as error:

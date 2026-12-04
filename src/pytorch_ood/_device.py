@@ -75,14 +75,14 @@ def _module_device(module: Module) -> Optional[Tuple[torch.device, str]]:
     return None
 
 
-def _callable_device(value) -> Optional[Tuple[torch.device, str]]:
+def _read_device(value) -> Optional[Tuple[torch.device, str]]:
     """
     The device of a callable of the user: a module, a bound method of a module, or a
     ``functools.partial`` of those. ``None`` if it cannot be read (lambda, plain function, module
     without parameters and buffers).
     """
     if isinstance(value, functools.partial):
-        return _callable_device(value.func)
+        return _read_device(value.func)
     if isinstance(value, Module):
         return _module_device(value)
     # builtins and tensor methods have a __self__ too, so test for a module
@@ -91,6 +91,15 @@ def _callable_device(value) -> Optional[Tuple[torch.device, str]]:
         found = _module_device(owner)
         return None if found is None else (found[0], f"{found[1]} of its module")
     return None
+
+
+def device_of(value) -> Optional[torch.device]:
+    """
+    The device a driver sends raw inputs to for the callable ``value`` (see
+    :func:`_read_device`), or ``None`` if it cannot be read.
+    """
+    found = _read_device(value)
+    return None if found is None else found[0]
 
 
 def _declared(detector: "Detector") -> Tuple[Optional[str], Tuple[str, ...]]:
@@ -142,7 +151,7 @@ def _visit(detector: "Detector", prefix: Optional[str], add: _Add) -> None:
             continue
         _visit_state(value, _join(prefix, name), add)
     for name in heads:
-        found = _callable_device(getattr(detector, name, None))
+        found = _read_device(getattr(detector, name, None))
         if found is not None:
             add(_join(prefix, name), found[0], True, found[1])
 
@@ -181,15 +190,6 @@ def single_device(detector: "Detector", found: Sequence[_Source]) -> Optional[to
     return devices.pop() if devices else None
 
 
-def head_device(detector: "Detector") -> Optional[torch.device]:
-    """The device of the detector's first head whose device can be read."""
-    for name in _declared(detector)[1]:
-        found = _callable_device(getattr(detector, name, None))
-        if found is not None:
-            return found[0]
-    return None
-
-
 # -- checking representations ---------------------------------------------------------------
 
 
@@ -226,7 +226,6 @@ def check_device(
     detector: "Detector",
     arguments: Sequence[Tuple[str, object]],
     labels: Optional[Tuple[str, object]] = None,
-    against_detector: bool = True,
     produced_by: Optional[str] = None,
 ) -> None:
     """
@@ -235,22 +234,19 @@ def check_device(
 
     :param arguments: pairs ``(name, value)``
     :param labels: pair ``(name, value)`` of the labels, if any
-    :param against_detector: compare with the detector's device. ``False`` for fits that take
-        their data on any device.
     :param produced_by: name of the producer, if the arguments are its output and not something
         the caller passed
     :raises DeviceMismatchError: on a mismatch
     """
     found = [nt for name, value in arguments for nt in _tensors(value, name)]
-    if against_detector:
-        state = sources(detector)
-        device = single_device(detector, state)
-        if device is not None:
-            for name, tensor in found:
-                if tensor.device != device:
-                    raise DeviceMismatchError(
-                        _mismatch(detector, name, tensor, device, state, produced_by)
-                    )
+    state = sources(detector)
+    device = single_device(detector, state)
+    if device is not None:
+        for name, tensor in found:
+            if tensor.device != device:
+                raise DeviceMismatchError(
+                    _mismatch(detector, name, tensor, device, state, produced_by)
+                )
     if not found:
         return
     first_name, first = found[0]
@@ -331,7 +327,7 @@ def producer_device(
     value = getattr(detector, name, None) if name else None
     items = list(enumerate(value)) if isinstance(value, (list, tuple)) else [(None, value)]
     for index, item in items:
-        found = _callable_device(item)
+        found = _read_device(item)
         if found is not None:
             label = name if index is None else f"{name}[{index}]"
             return found[0], f"taken from the {found[1]} of `{label}`"
@@ -401,7 +397,7 @@ def explain_head_error(
         name
         for name in _declared(detector)[1]
         if getattr(detector, name, None) is not None
-        and _callable_device(getattr(detector, name)) is None
+        and _read_device(getattr(detector, name)) is None
     ]
     if not heads:
         return None
@@ -440,26 +436,6 @@ def check_fit_device(
             f"on {device}, the device of:\n{_describe(state)}\n"
             f"Move the detector to the model with detector.to({str(fit_device)!r})."
         )
-
-
-def fit_target(
-    detector: "Detector", fit_device: Optional[torch.device] = None
-) -> Optional[torch.device]:
-    """
-    Where a fit that takes its data on any device (``_fit_accepts_any_device``) puts its results:
-    the device of the heads, else the device raw inputs are sent to (the producer's, else the
-    detector's), else ``fit_device``, else ``None`` (they stay with the data). Read it before the
-    fit: the fit may replace the state the detector's device is read from.
-    """
-    device = head_device(detector)
-    if device is not None:
-        return device
-    try:
-        device = producer_device(detector)[0]
-    except DeviceMismatchError:
-        # stale state on several devices, which the fit replaces or the next predict reports
-        device = None
-    return device if device is not None else fit_device
 
 
 # -- moving ---------------------------------------------------------------------------------
@@ -557,32 +533,22 @@ def explain_out_of_memory(
     the_set: Sequence,
     error: Exception,
     method: str,
-    moving: bool = False,
 ):
     """
     The out-of-memory error ``error`` with a hint on fitting large sets; raise it ``from error``.
 
     :param method: name of the fit method that was called, e.g. ``"fit_features"``
-    :param moving: whether it happened while the fitted state was moved to ``device`` (fits that
-        take their data on any device), not while fitting on it
     """
     cls = type(detector).__name__
     gib = _nbytes(the_set) / 2**30
-    if moving:
-        what = f"moving the fitted state of {cls} to {device}"
-        fix = (
-            "Keep it on the CPU: keep the detector and its model or head on the CPU, or pin a "
-            "nearest-neighbor search to the CPU with search=TorchNearestNeighbors(device='cpu')."
-        )
-    else:
-        what = f"fitting {cls} on {device}"
-        fix = (
-            "A detector is fitted on the device of its model. To fit on the CPU, extract the "
-            f"representations yourself, call {method} with CPU tensors on a detector that is on "
-            f"the CPU, and move it with detector.to({str(device)!r}) afterwards. A "
-            "nearest-neighbor search (KNN, NNGuide) can be kept on the CPU with "
-            "search=TorchNearestNeighbors(device='cpu')."
-        )
+    what = f"fitting {cls} on {device}"
+    fix = (
+        "A detector is fitted on the device of its model. To fit on the CPU, extract the "
+        f"representations yourself, call {method} with CPU tensors on a detector that is on "
+        f"the CPU, and move it with detector.to({str(device)!r}) afterwards. A "
+        "nearest-neighbor search (KNN, NNGuide) can be kept on the CPU with "
+        "search=TorchNearestNeighbors(device='cpu')."
+    )
     return type(error)(
         f"Out of memory while {what}: the fit set has {gib:.2f} GiB. {fix}\n"
         f"Original error: {error}"

@@ -11,6 +11,7 @@ from typing import Callable, Optional
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.utils.data import DataLoader
 from typing_extensions import Self
 
 from ..api import (
@@ -46,11 +47,10 @@ class NNGuide(FeaturesDetector):
     which you can do by fitting on a subset.
 
     The neighbors are found by ``search``. ``fit(loader)`` leaves an unpinned bank where the model
-    returns its output; a direct ``fit_features`` puts it on the device of ``head`` or, if that
-    cannot be read (e.g. a lambda), on the device inputs are sent to. A pinned search stays where
-    it is, which is how to keep a bank too large for the GPU on the CPU, as in the example.
-    Features passed to ``predict_features`` have to be on the device of ``head``, wherever the
-    bank is.
+    returns its output; ``fit_features`` needs the features on the device of ``head`` and leaves
+    the bank there. A pinned search stays where it is, which is how to keep a bank too large for
+    the GPU on the CPU, as in the example. Features passed to ``predict_features`` have to be on
+    the device of ``head``, wherever the bank is.
 
     .. rubric:: Examples
 
@@ -82,9 +82,6 @@ class NNGuide(FeaturesDetector):
 
     requires_fit = True
     _head_names = ("head",)
-    # the search stores the bank: fit(loader) hands the features on from the CPU, they are sent
-    # to the head in blocks, and the search is moved to the device of the head afterwards
-    _fit_accepts_any_device = True
 
     def __init__(
         self,
@@ -118,28 +115,52 @@ class NNGuide(FeaturesDetector):
     def fit_features(self, z: Tensor, labels: Tensor, batch_size: int = 4096) -> Self:
         """
         Build the energy-scaled feature bank from pre-extracted features and fit the search with
-        it. ``z`` may be on any device: it is sent to ``head`` in blocks of ``batch_size``, and the
-        search is moved to the device of ``head`` afterwards, unless it is pinned.
+        it. ``z`` has to be on the device of ``head``; the energies are computed in blocks of
+        ``batch_size``, which bounds the memory of the intermediate results. An unpinned search
+        stores the bank where ``z`` is.
 
         :param z: features of shape :math:`N \\times D`
         :param labels: class labels of shape :math:`N`; OOD samples (label below zero) are ignored
-        :param batch_size: number of samples sent to ``head`` at once; lower it to reduce peak GPU
+        :param batch_size: number of samples scored by ``head`` at once; lower it to reduce peak
             memory
         :return: self
         :raise ValueError: if fewer than :math:`k` ID samples are given
         """
         _check_k(self.k, len(labels), "ID samples")
+        self._fit_bank(z, None, batch_size)
+        return self
+
+    def fit(self, data_loader: DataLoader) -> Self:
+        """
+        Extract the features of the ID samples of ``data_loader`` with the ``encoder`` and build
+        the bank from them. The features are collected on the CPU and sent to ``head`` in blocks,
+        so a search pinned to the CPU never holds them on the GPU; an unpinned search is moved to
+        the device of the model's output afterwards.
+
+        :param data_loader: data loader yielding ``(x, y)`` batches
+        :return: the fitted detector
+        :raises ModelNotSetException: if the detector has no ``encoder``
+        :raises ValueError: if the loader contains fewer than :math:`k` in-distribution samples
+        """
+        self._require_producer()
+        z, y, fit_device = self._extract(data_loader)
+        _check_k(self.k, len(y), "ID samples")
+        self._fit_bank(z, fit_device)
+        self._components_to(fit_device)
+        return self
+
+    def _fit_bank(self, z: Tensor, block_device: Optional[torch.device], batch_size: int = 4096):
+        """
+        Fit the search with the energy-scaled bank of ``z``. The blocks of ``batch_size`` rows
+        are sent to ``block_device``, if given; the bank is collected on the device of ``z``.
+        """
 
         def scaled(z_batch: Tensor) -> Tensor:
             energy = torch.logsumexp(self.head(z_batch), dim=1)
             return F.normalize(z_batch, dim=1) * energy[:, None]
 
-        # the blocks go to where the head is; the bank is collected on the device of z
-        head_device = self._fit_target()
-        self.search.fit(apply_in_batches(scaled, z.detach(), batch_size, head_device))
+        self.search.fit(apply_in_batches(scaled, z.detach(), batch_size, block_device))
         self._is_fitted = True
-
-        return self
 
     @torch.no_grad()
     def predict_features(self, z: Tensor) -> Tensor:

@@ -11,6 +11,7 @@ from typing import Callable, Optional
 
 import torch
 from torch import Tensor
+from torch.utils.data import DataLoader
 from typing_extensions import Self
 
 from ..api import (
@@ -41,12 +42,11 @@ class KNN(FeaturesDetector):
     The neighbors are found by ``search``, by default an exact search with
     :class:`TorchNearestNeighbors <pytorch_ood.utils.TorchNearestNeighbors>`. That search keeps
     the features of the :math:`N` fitted samples in memory (:math:`N \\times D` values):
-    :meth:`fit` leaves an unpinned reference set where the encoder returns its output. A direct
-    :meth:`fit_features` on a detector whose encoder is on the GPU also puts an unpinned set
-    there (on the device inputs are sent to), and :meth:`to` moves it. A pinned search stays where
-    it is: for a fitted set too large for the GPU, pin it to the CPU with
-    ``search=TorchNearestNeighbors(device="cpu")``. Queries may be on any device; the scores are
-    returned on the device of the queries.
+    :meth:`fit` leaves an unpinned reference set where the encoder returns its output.
+    :meth:`fit_features` leaves it where the features are given (KNN has no device of its own),
+    and :meth:`to` moves it. A pinned search stays where it is: for a fitted set too large for the
+    GPU, pin it to the CPU with ``search=TorchNearestNeighbors(device="cpu")``. Queries may be on
+    any device; the scores are returned on the device of the queries.
 
     The original paper found that using contrastive pre-training could increase the performance.
 
@@ -77,9 +77,6 @@ class KNN(FeaturesDetector):
     )
 
     requires_fit = True
-    # the search stores the fitted set: fit(loader) hands it on from the CPU, and the search is
-    # moved to the device of the encoder's output afterwards
-    _fit_accepts_any_device = True
 
     # matches the ``K`` sweep used by OpenOOD
     #: Default search space for :class:`pytorch_ood.utils.GridSearch`.
@@ -145,8 +142,7 @@ class KNN(FeaturesDetector):
     def fit_features(self, z: Tensor, labels: Tensor) -> Self:
         """
         Fits the nearest-neighbor search. Ignores OOD inputs. The features may be on any device;
-        an unpinned search stores them on the device inputs are sent to if the encoder has one,
-        else where they are.
+        an unpinned search stores them where they are.
 
         :param z: features of shape :math:`N \\times D`
         :param labels: labels for features, shape :math:`N`
@@ -159,6 +155,24 @@ class KNN(FeaturesDetector):
         self.search.fit(self._prepare(z.detach()))
         self._is_fitted = True
 
+        return self
+
+    def fit(self, data_loader: DataLoader) -> Self:
+        """
+        Extract the features of the ID samples of ``data_loader`` with the ``encoder`` and fit
+        the search with them. The features are collected on the CPU, so a search pinned to the
+        CPU never holds them on the GPU; an unpinned search is moved to the device of the
+        encoder's output afterwards.
+
+        :param data_loader: data loader yielding ``(x, y)`` batches
+        :return: the fitted detector
+        :raises ModelNotSetException: if the detector has no ``encoder``
+        :raises ValueError: if the loader contains fewer than ``k`` in-distribution samples
+        """
+        self._require_producer()
+        z, y, fit_device = self._extract(data_loader)
+        self.fit_features(z, y)
+        self._components_to(fit_device)
         return self
 
     def _components_to(self, device: torch.device) -> None:

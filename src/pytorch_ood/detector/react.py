@@ -72,8 +72,6 @@ class ReAct(FeatureMapsDetector):
 
     requires_fit = True
     _head_names = ("head",)
-    #: the fit set stays on the CPU: the quantiles are computed with NumPy
-    _fit_accepts_any_device = True
 
     #: Default search space for :class:`pytorch_ood.utils.GridSearch`, with fractions in :math:`[0, 1]`.
     #: Tuning re-fits the detector so the threshold is re-estimated for each percentile.
@@ -123,8 +121,13 @@ class ReAct(FeatureMapsDetector):
         self._require_producer()
 
         activations = []
+        checked = False
         for x, _ in _id_batches(data_loader):
             z = self._call_producer(x)
+            if not checked:
+                # the percentile is computed on the CPU, but the head has to be where the maps are
+                self._check_fit_device(z)
+                checked = True
             activations.append(z.detach().flatten().cpu())
 
         self._set_threshold_from_activations(torch.cat(activations))
