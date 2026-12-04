@@ -4,13 +4,15 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, ClassVar, Dict, FrozenSet, Iterable, List, Optional, Union
+from typing import Callable, ClassVar, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 import torch
 from torch import Tensor
-from torch.nn import Module, Parameter
 from torch.utils.data import DataLoader
 from typing_extensions import Self
+
+from . import _device
+from ._device import DeviceMismatchError as DeviceMismatchError  # re-exported
 
 log = logging.getLogger(__name__)
 
@@ -206,26 +208,49 @@ class BenchmarkInfo:
 # -- Detectors ------------------------------------------------------------------
 
 
+def _named_arguments(signature: inspect.Signature, bound: inspect.BoundArguments):
+    """The arguments of a call as pairs ``(name, value)``, without ``self``."""
+    for name, value in list(bound.arguments.items())[1:]:
+        kind = signature.parameters[name].kind
+        if kind is inspect.Parameter.VAR_KEYWORD:
+            yield from value.items()
+        elif kind is inspect.Parameter.VAR_POSITIONAL:
+            yield from ((f"{name}[{i}]", v) for i, v in enumerate(value))
+        else:
+            yield name, value
+
+
 def _wrap_predict_method(cls: type, name: str) -> None:
     """
     Wraps the method ``name`` if ``cls`` itself defines it, so that it runs under
-    :class:`torch.no_grad`, which makes scores non-differentiable, and receives its tensor
-    arguments on the detector's device, if the detector has one. Tensors nested in lists are not
-    moved.
+    :class:`torch.no_grad`, which makes scores non-differentiable, and raises
+    :class:`DeviceMismatchError` if a tensor argument (also in lists and tuples) is not on the
+    detector's device. Nothing is moved.
     """
     method = cls.__dict__.get(name)
     if method is None:
         return
+    signature = inspect.signature(method)
 
     # functools.wraps also sets __wrapped__, so that inspect.signature (and the docs) show
     # the parameters of the wrapped method instead of *args, **kwargs
     @functools.wraps(method)
     def wrapped(self, *args, **kwargs):
-        device = self.device
-        if device is not None:
-            args, kwargs = self._move_tensor_arguments_to_device(args, kwargs, device)
-        with torch.no_grad():
-            return method(self, *args, **kwargs)
+        # the names of the arguments are only needed for the error
+        if not _device.on_one_device(self, (*args, *kwargs.values())):
+            bound = signature.bind(self, *args, **kwargs)
+            _device.check_device(self, list(_named_arguments(signature, bound)))
+        try:
+            with torch.no_grad():
+                return method(self, *args, **kwargs)
+        except RuntimeError as error:
+            bound = signature.bind(self, *args, **kwargs)
+            explained = _device.explain_head_error(
+                self, error, list(_named_arguments(signature, bound))
+            )
+            if explained is None:
+                raise
+            raise explained from error
 
     setattr(cls, name, wrapped)
 
@@ -233,9 +258,13 @@ def _wrap_predict_method(cls: type, name: str) -> None:
 def _wrap_fit_method(cls: type, name: str) -> None:
     """
     Wraps the method ``name(representation, labels, ...)`` if ``cls`` itself defines it, so that
-    it receives only the ID rows of both, unless the detector sets ``_fit_uses_ood``. Warns if
-    rows were dropped and raises :class:`ValueError` if no ID row is left. Gradients stay enabled
-    and arguments stay on their device.
+
+    - it raises :class:`DeviceMismatchError` if the representation is not on the detector's
+      device, or the labels are not on the device of the representation. Nothing is moved.
+    - it receives only the ID rows of both, unless the detector sets ``_fit_uses_ood``. Warns if
+      rows were dropped and raises :class:`ValueError` if no ID row is left.
+
+    Gradients stay enabled.
 
     :raises TypeError: if the method does not name these two parameters
     """
@@ -256,13 +285,25 @@ def _wrap_fit_method(cls: type, name: str) -> None:
     def wrapped(self, *args, **kwargs):
         bound = signature.bind(self, *args, **kwargs)
         y = bound.arguments.get(labels)
+        _device.check_device(
+            self, [(representation, bound.arguments[representation])], labels=(labels, y)
+        )
         if not self._fit_uses_ood and isinstance(y, Tensor):
             from .utils.utils import _id_rows_for_fit
 
             bound.arguments[representation], bound.arguments[labels] = _id_rows_for_fit(
                 bound.arguments[representation], y
             )
-        return method(*bound.args, **bound.kwargs)
+        try:
+            result = method(*bound.args, **bound.kwargs)
+        except RuntimeError as error:
+            explained = _device.explain_head_error(
+                self, error, [(representation, bound.arguments[representation])]
+            )
+            if explained is None:
+                raise
+            raise explained from error
+        return result
 
     setattr(cls, name, wrapped)
 
@@ -275,6 +316,12 @@ class Detector(ABC):
     ``fit(data_loader)`` entry point. Semantic subclasses refine
     this contract with alternate representation-specific methods such as
     ``predict_logits(...)`` or ``predict_features(...)``.
+
+    **Devices.** A detector computes on one device, see :attr:`device`. Representations passed
+    to ``predict_<kind>`` and ``fit_<kind>`` have to be on it, otherwise
+    :class:`DeviceMismatchError` is raised; raw inputs are sent to the model. :meth:`to` moves
+    a detector. A tensor that a subclass stores in an attribute counts for the device, except
+    the model, which only decides where raw inputs are sent.
     """
 
     requires_fit = False  #: Whether ``fit(...)`` must be called before scoring.
@@ -294,13 +341,21 @@ class Detector(ABC):
     """
 
     #: The attribute that computes the representation from raw inputs (``model``, ``encoder``,
-    #: ``backbone``), or ``None`` if there is no single one.
+    #: ``backbone``), or ``None`` if there is none. It may hold a list of modules. It belongs to
+    #: the user: only :meth:`to` moves it, and it is not part of :attr:`device`.
     _producer_name: ClassVar[Optional[str]] = None
+
+    #: Attributes that hold a callable of the user which receives the representation (``head``).
+    #: Only :meth:`to` moves them; they are part of :attr:`device`.
+    _head_names: ClassVar[Tuple[str, ...]] = ()
 
     #: Whether fitting uses OOD samples (labels below zero). If ``False``, ``fit(...)`` and
     #: ``fit_<kind>(...)`` ignore them with a warning, and raise :class:`ValueError` if no ID
     #: sample is left.
     _fit_uses_ood: ClassVar[bool] = False
+
+    #: Marks detectors for the device module, which cannot import this class.
+    _is_detector: ClassVar[bool] = True
 
     def _require_producer(self) -> Callable[[Tensor], Tensor]:
         """
@@ -313,29 +368,99 @@ class Detector(ABC):
             raise ModelNotSetException
         return producer
 
-    def _fit_device(self) -> Union[str, torch.device]:
+    def _call_producer(self, x: Tensor, call: Optional[Callable] = None):
         """
-        The detector's device, or ``"cpu"`` (with a warning, and the detector moved there) if it
-        has none.
+        Send ``x`` to the device of the producer and call it (or ``call``, if the producer is
+        not called directly). A device mismatch in the call is explained.
         """
-        device = self.device
-        if device is None:
-            device = "cpu"
-            log.warning(f"No device set. Will use '{device}'.")
-            self.to(device)
-        return device
+        return _device.call_producer(self, x, call=call)
+
+    def _check_device(
+        self,
+        *arguments: Tuple[str, object],
+        labels: Optional[Tuple[str, object]] = None,
+        produced: bool = False,
+    ) -> None:
+        """
+        Raise :class:`DeviceMismatchError` unless the tensors in ``arguments``, pairs
+        ``(name, value)``, are on the detector's device, and ``labels`` on theirs. For methods
+        that no wrapper checks: ``fit_structured``, and ``predict`` methods that score without
+        calling a ``predict_<kind>`` method.
+
+        :param labels: pair ``(name, value)`` of the labels, if any
+        :param produced: whether the arguments are the output of the producer
+        """
+        _device.check_device(
+            self,
+            list(arguments),
+            labels=labels,
+            produced_by=self._producer_name if produced else None,
+        )
+
+    def _check_fit_device(self, output) -> torch.device:
+        """
+        The *fit device*: the device of ``output``, what the producer returned for the first
+        batch of a fit loader (a tensor, or a list or tuple of tensors).
+
+        :raises DeviceMismatchError: if the detector has a device and it is not the fit device.
+            ``fit`` does not move existing state.
+        """
+        fit_device = _device.first_tensor(output).device
+        _device.check_fit_device(self, fit_device)
+        return fit_device
+
+    def _components_to(self, device: torch.device) -> None:
+        """
+        Forward ``device`` to components that place their own data, such as a nearest-neighbor
+        search. Called by :meth:`to`, and by a detector's own ``fit`` that collects its data on
+        the CPU. Does nothing by default.
+        """
+
+    def _extract(
+        self, data_loader: DataLoader, call: Optional[Callable] = None, flatten: bool = True
+    ):
+        """
+        The outputs of the producer for the ID samples of ``data_loader``, collected on the
+        CPU, their labels, and the *fit device* (see :meth:`_check_fit_device`).
+
+        :param call: what to call with the inputs, if not the producer itself
+        :param flatten: flatten the outputs per sample
+        :raises DeviceMismatchError: see :meth:`_check_fit_device`
+        """
+        from .utils.utils import _id_batches
+
+        zs, ys, fit_device = [], [], None
+        with torch.no_grad():
+            for x, y in _id_batches(data_loader):
+                z = self._call_producer(x, call=call)
+                if fit_device is None:
+                    fit_device = self._check_fit_device(z)
+                zs.append((z.reshape(len(z), -1) if flatten else z).cpu())
+                ys.append(y.cpu())
+        return torch.cat(zs), torch.cat(ys), fit_device
+
+    def _fit_placed(self, fit: Callable, fit_device: torch.device, *the_set) -> None:
+        """
+        Place ``the_set`` (tensors, or lists of tensors) on ``fit_device`` and call ``fit``
+        with it. An out-of-memory error is raised with a hint on fitting large sets.
+        """
+        method = getattr(fit, "__name__", "fit_<kind>")
+        try:
+            fit(*(_device.place(value, fit_device) for value in the_set))
+        except torch.cuda.OutOfMemoryError as error:
+            raise _device.explain_out_of_memory(
+                self, fit_device, the_set, error, method
+            ) from error
 
     def _predict_produced(self, x: Tensor, predict: Callable[[Tensor], Tensor]) -> Tensor:
         """
-        Moves ``x`` to the detector's device, computes its representation with the producer
-        under :func:`torch.no_grad` and scores it with ``predict``.
+        Sends ``x`` to the producer, computes its representation under :func:`torch.no_grad`
+        and scores it with ``predict``.
         """
-        producer = self._require_producer()
-        device = self.device
-        if device is not None:
-            x = x.to(device)
+        self._require_producer()
         with torch.no_grad():
-            z = producer(x)
+            z = self._call_producer(x)
+        self._check_device((self._producer_name, z), produced=True)
         return predict(z)
 
     def _fit_produced(
@@ -343,132 +468,42 @@ class Detector(ABC):
     ) -> Self:
         """
         Extracts the representations of the ID samples in ``data_loader`` with the producer and
-        calls ``fit`` on them. Does nothing if the detector requires no fitting.
+        calls ``fit`` on them, on the device the producer returns them on. Does nothing if the
+        detector requires no fitting.
         """
         if not self.requires_fit:
             return self
-        producer = self._require_producer()
-
-        from .utils import extract_features
-
-        z, y = extract_features(data_loader, producer, device=self._fit_device())
-        return fit(z, y)
-
-    @staticmethod
-    def _move_value_to_device(value, device: torch.device):
-        """
-        Move common detector-owned state to the given device.
-        """
-        if isinstance(value, Module):
-            value.to(device)
-            return value
-
-        if isinstance(value, Parameter):
-            return Parameter(value.detach().to(device), requires_grad=value.requires_grad)
-
-        if isinstance(value, Tensor):
-            return value.to(device)
-
-        owner = getattr(value, "__self__", None)
-        if isinstance(owner, Module):
-            owner.to(device)
-            return value
-
-        if isinstance(value, list):
-            return [Detector._move_value_to_device(v, device) for v in value]
-
-        if isinstance(value, tuple):
-            return tuple(Detector._move_value_to_device(v, device) for v in value)
-
-        if isinstance(value, dict):
-            for key, inner in value.items():
-                value[key] = Detector._move_value_to_device(inner, device)
-            return value
-
-        return value
-
-    @staticmethod
-    def _move_tensor_arguments_to_device(args, kwargs, device: torch.device):
-        """
-        Move tensor-valued positional and keyword arguments to ``device``.
-        """
-        moved_args = tuple(
-            value.to(device) if isinstance(value, Tensor) else value for value in args
-        )
-        moved_kwargs = {
-            key: value.to(device) if isinstance(value, Tensor) else value
-            for key, value in kwargs.items()
-        }
-        return moved_args, moved_kwargs
-
-    @staticmethod
-    def _infer_value_device(value):
-        """
-        Infer the device of common detector-owned state, if any.
-        """
-        if isinstance(value, Module):
-            try:
-                return next(value.parameters()).device
-            except StopIteration:
-                try:
-                    return next(value.buffers()).device
-                except StopIteration:
-                    return None
-
-        if isinstance(value, Tensor):
-            return value.device
-
-        owner = getattr(value, "__self__", None)
-        if isinstance(owner, Module):
-            return Detector._infer_value_device(owner)
-
-        if isinstance(value, (list, tuple)):
-            for inner in value:
-                device = Detector._infer_value_device(inner)
-                if device is not None:
-                    return device
-            return None
-
-        if isinstance(value, dict):
-            for inner in value.values():
-                device = Detector._infer_value_device(inner)
-                if device is not None:
-                    return device
-            return None
-
-        return None
+        self._require_producer()
+        z, y, fit_device = self._extract(data_loader)
+        self._fit_placed(fit, fit_device, z, y)
+        return self
 
     @property
-    def device(self):
+    def device(self) -> Optional[torch.device]:
         """
-        The device of the detector's owned torch state, if one can be inferred.
+        The device the detector computes on: the device of the tensors it holds (weights given
+        to it, fitted state) and of its head, or ``None`` if it holds neither. It is read from
+        them on every access. The model is not part of it.
+
+        :raises DeviceMismatchError: if they are on more than one device
         """
-        for value in vars(self).values():
-            device = self._infer_value_device(value)
-            if device is not None:
-                return device
+        return _device.single_device(self, _device.sources(self))
 
-        return getattr(self, "_device", None)
-
-    def to(self, device: Union[str, torch.device]) -> Self:
+    def to(self, device: _device.Device) -> Self:
         """
-        Move detector-owned modules and tensor state to ``device``.
+        Move the detector to ``device``: the tensors and modules it holds, and the model and
+        head it was given.
 
-        This is a detector-level analogue of ``nn.Module.to(...)``. It moves
-        modules, tensors, and common container-valued state stored on the
-        detector itself.
+        .. note:: This moves your model in place, as ``model.to(device)`` does. A lambda or
+            plain function cannot be moved; a warning says so.
 
         :param device: target device, e.g. ``"cuda:0"`` or a :class:`torch.device`
         :return: self
         """
         device = torch.device(device)
-        self._device = device
-
-        for attr, value in list(vars(self).items()):
-            if attr == "_device":
-                continue
-            setattr(self, attr, self._move_value_to_device(value, device))
-
+        _device.move_own_state(self, device)
+        _device.move_callables(self, device)
+        self._components_to(device)
         return self
 
     def get_hyperparameters(self) -> Dict:
@@ -519,12 +554,16 @@ class Detector(ABC):
         Fit the detector to a dataset. Some methods require this.
 
         The base implementation does nothing and returns ``self`` for detectors
-        with ``requires_fit = False``. Detectors that require fitting override it.
+        with ``requires_fit = False``. Detectors that require fitting override it. The inputs
+        are sent to the device of the model, and the fitted state is created on the device the
+        model returns its output on.
 
         :param data_loader: data loader to fit on. This is usually the training set,
             yielding batches ``(x, y)``.
         :return: the fitted detector
         :raises NotImplementedError: if the detector requires fitting but does not override ``fit()``
+        :raises DeviceMismatchError: if the detector holds tensors or a head on another device
+            than the output of the model
         """
         if self.requires_fit:
             raise NotImplementedError(
@@ -556,6 +595,9 @@ class LogitsDetector(Detector):
     Subclasses implement ``predict_logits(...)`` and optionally ``fit_logits(...)``.
     The default ``predict(x)`` and ``fit(data_loader)`` implementations
     forward raw inputs through ``self.model`` to obtain logits first.
+    ``predict_logits`` and ``fit_logits`` raise
+    :class:`~pytorch_ood.api.DeviceMismatchError` if their tensor arguments are not on the
+    detector's :attr:`device <pytorch_ood.api.Detector.device>`.
     """
 
     _producer_name = "model"
@@ -569,7 +611,7 @@ class LogitsDetector(Detector):
         """
         Apply the model and forward its logits to ``predict_logits(...)``.
 
-        ``x`` is moved to the detector's device (if one is set). The model is called as
+        ``x`` is sent to the device of the model. The model is called as
         is; it is not switched to evaluation mode.
 
         :param x: input batch, e.g. images of shape :math:`B \\times C \\times H \\times W`
@@ -584,10 +626,14 @@ class LogitsDetector(Detector):
         Extract logits of the ID samples in a loader with the detector's model and forward them
         to ``fit_logits(...)``. Does nothing if the detector requires no fitting.
 
+        The fitted state is created on the device the model returns its output on.
+
         :param data_loader: loader yielding batches ``(x, y)``; OOD samples are ignored
         :return: the fitted detector
         :raises ModelNotSetException: if the detector has no model
         :raises ValueError: if the loader contains no ID samples
+        :raises DeviceMismatchError: if the detector holds tensors or a head on another device
+            than the output of the model
         """
         return self._fit_produced(data_loader, self.fit_logits)
 
@@ -624,6 +670,9 @@ class FeaturesDetector(Detector):
     Subclasses implement ``predict_features(...)`` and, when fitting is required,
     ``fit_features(...)``. The default ``predict(x)`` and ``fit(data_loader)`` implementations
     forward raw inputs through ``self.encoder`` to obtain features first.
+    ``predict_features`` and ``fit_features`` raise
+    :class:`~pytorch_ood.api.DeviceMismatchError` if their tensor arguments are not on the
+    detector's :attr:`device <pytorch_ood.api.Detector.device>`.
 
     **Parameter naming convention**: Subclasses that accept a feature extractor should use
     the parameter name ``encoder`` to receive a callable that produces pooled feature vectors
@@ -641,7 +690,7 @@ class FeaturesDetector(Detector):
         """
         Apply the encoder and forward its features to ``predict_features(...)``.
 
-        ``x`` is moved to the detector's device (if one is set). The encoder is called as
+        ``x`` is sent to the device of the encoder. The encoder is called as
         is; it is not switched to evaluation mode.
 
         :param x: input batch, e.g. images of shape :math:`B \\times C \\times H \\times W`
@@ -656,10 +705,14 @@ class FeaturesDetector(Detector):
         Extract features of the ID samples in a loader with the detector's encoder and forward
         them to ``fit_features(...)``. Does nothing if the detector requires no fitting.
 
+        The fitted state is created on the device the encoder returns its output on.
+
         :param data_loader: loader yielding batches ``(x, y)``; OOD samples are ignored
         :return: the fitted detector
         :raises ModelNotSetException: if the detector has no encoder
         :raises ValueError: if the loader contains no ID samples
+        :raises DeviceMismatchError: if the detector holds tensors or a head on another device
+            than the output of the encoder
         """
         return self._fit_produced(data_loader, self.fit_features)
 
@@ -695,7 +748,9 @@ class FeatureMapsDetector(Detector):
     Subclasses implement ``predict_feature_maps(...)`` and, when fitting is
     required, ``fit_feature_maps(...)`` and ``fit(data_loader)``. The default ``predict(x)``
     forwards raw inputs through ``self.backbone`` to obtain feature maps first; there is no
-    default ``fit(data_loader)``.
+    default ``fit(data_loader)``. ``predict_feature_maps`` and ``fit_feature_maps`` raise
+    :class:`~pytorch_ood.api.DeviceMismatchError` if their tensor arguments are not on the
+    detector's :attr:`device <pytorch_ood.api.Detector.device>`.
 
     **Parameter naming convention**: Subclasses that accept a feature extractor should use
     the parameter name ``backbone`` to receive a callable that produces spatial feature maps
@@ -716,7 +771,7 @@ class FeatureMapsDetector(Detector):
         """
         Apply the backbone and forward its feature maps to ``predict_feature_maps(...)``.
 
-        ``x`` is moved to the detector's device (if one is set). The backbone is called as
+        ``x`` is sent to the device of the backbone. The backbone is called as
         is; it is not switched to evaluation mode.
 
         :param x: input batch, e.g. images of shape :math:`B \\times C \\times H \\times W`
@@ -757,7 +812,9 @@ class StructuredDetector(Detector):
 
     This is used for detectors whose non-model interface is not well described
     by a single tensor family, for example lists of per-layer features or mixed
-    inputs such as logits plus feature maps.
+    inputs such as logits plus feature maps. ``predict_structured`` and ``fit_structured``
+    raise :class:`~pytorch_ood.api.DeviceMismatchError` if their tensor arguments are not on the
+    detector's :attr:`device <pytorch_ood.api.Detector.device>`.
     """
 
     def __init_subclass__(cls, **kwargs):

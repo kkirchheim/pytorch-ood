@@ -1,8 +1,10 @@
 import pytest
 import torch
+from torch.utils.data import DataLoader, TensorDataset
 
 from pytorch_ood.detector import NNGuide
 from pytorch_ood.utils import TorchNearestNeighbors
+from tests.helpers import ClassificationModel, requires
 
 
 def _reference_scores(head, z_train, z, k):
@@ -47,3 +49,30 @@ class TestNNGuideReference:
         torch.testing.assert_close(
             detector.predict_features(self.z), expected.predict_features(self.z)
         )
+
+    def test_head_without_a_device(self):
+        """A lambda head has no readable device: the blocks stay where the features are."""
+        labels = torch.zeros(200, dtype=torch.long)
+        expected = NNGuide(None, self.head, k=5).fit_features(self.z_train, labels)
+        detector = NNGuide(None, lambda z: self.head(z), k=5).fit_features(self.z_train, labels)
+        assert detector.device is None
+        torch.testing.assert_close(
+            detector.predict_features(self.z), expected.predict_features(self.z)
+        )
+
+
+@requires(cuda=1)
+def test_lambda_head_with_a_model_on_the_accelerator(accelerator):
+    """The head has no readable device: fit data of any device is accepted, inputs are scored where
+    the model is, and ``to`` warns that it cannot move the head."""
+    model = ClassificationModel().eval().to(accelerator)
+    detector = NNGuide(model.features, head=lambda z: model.classifier(z), k=3)
+    x = torch.randn(24, 10)
+    loader = DataLoader(TensorDataset(x, torch.arange(24) % 3), batch_size=6)
+
+    detector.fit(loader)
+
+    assert detector.device is None
+    assert detector(x[:5].to(accelerator)).device == accelerator
+    with pytest.warns(UserWarning, match="could not move"):
+        detector.to(accelerator)

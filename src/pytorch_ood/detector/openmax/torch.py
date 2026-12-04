@@ -108,12 +108,8 @@ class OpenMax(LogitsDetector):
         if self.model is None:
             raise ModelNotSetException
 
-        device = self.device
-        if device is not None:
-            x = x.to(device)
-
         with torch.no_grad():
-            logits = self.model(x)
+            logits = self._call_producer(x)
 
         return self.predict_logits(logits)
 
@@ -126,7 +122,6 @@ class OpenMax(LogitsDetector):
         if self._openmax is None:
             raise RequiresFittingException()
 
-        device = self.device or logits.device
         scores = self._openmax.predict(logits.detach().cpu().numpy())[:, 0]
         dtype = torch.promote_types(logits.dtype, torch.float32)
-        return torch.tensor(scores, device=device, dtype=dtype)
+        return torch.as_tensor(scores, device=logits.device, dtype=dtype)

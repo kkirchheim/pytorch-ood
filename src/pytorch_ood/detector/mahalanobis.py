@@ -8,11 +8,10 @@
 
 import logging
 import warnings
-from typing import Callable, List, Optional, Union
+from typing import Callable, List, Optional
 
 import torch
 from torch import Tensor
-from torch.autograd import Variable
 from torch.utils.data import DataLoader
 from typing_extensions import Self
 
@@ -25,7 +24,7 @@ from ..api import (
     RequiresFittingException,
     Task,
 )
-from ..utils.utils import _fit_gaussian, _squared_mahalanobis
+from ..utils.utils import _fit_gaussian, _Gaussian, _squared_mahalanobis
 
 log = logging.getLogger(__name__)
 
@@ -103,10 +102,15 @@ class Mahalanobis(FeaturesDetector):
         :return: the fitted detector
         :raises ValueError: if the regularized covariance is not positive definite (e.g. ``eps=0``)
         """
-        device = self.device or z.device
-        z = z.detach().to(device)
-        y = y.to(device)
+        self._assign_class_gaussian(self._fit_class_gaussian(z, y))
+        return self
 
+    def _assign_class_gaussian(self, gaussian: _Gaussian) -> None:
+        self.mu, self.cov, self.precision = gaussian.mu, gaussian.cov, gaussian.precision
+        self._whitening, self._whitened_mu = gaussian.whitening, gaussian.whitened_mu
+
+    def _fit_class_gaussian(self, z: Tensor, y: Tensor) -> _Gaussian:
+        """The class Gaussians of ``z``, without touching the state of the detector."""
         log.debug("Calculating mahalanobis parameters.")
         classes = y.unique()
 
@@ -114,12 +118,9 @@ class Mahalanobis(FeaturesDetector):
         assert len(classes) == classes.max().item() + 1
 
         # as the reference implementation (sklearn EmpiricalCovariance): divided by N, float64
-        gaussian = _fit_gaussian(
-            z, y, n_classes=len(classes), eps=self.eps, use_pinv=self.use_pinv
+        return _fit_gaussian(
+            z.detach(), y, n_classes=len(classes), eps=self.eps, use_pinv=self.use_pinv
         )
-        self.mu, self.cov, self.precision = gaussian.mu, gaussian.cov, gaussian.precision
-        self._whitening, self._whitened_mu = gaussian.whitening, gaussian.whitened_mu
-        return self
 
     def _calc_gaussian_scores(self, z: Tensor) -> Tensor:
         """ """
@@ -220,21 +221,6 @@ class MahalanobisODIN(GradientDetector):
     def encoder(self, encoder: Optional[Callable[[Tensor], Tensor]]) -> None:
         self._base.encoder = encoder
 
-    @property
-    def device(self) -> Optional[torch.device]:
-        """The device of the underlying Mahalanobis detector, if one can be inferred."""
-        return self._base.device
-
-    def to(self, device: Union[str, torch.device]) -> Self:
-        """
-        Move the underlying Mahalanobis detector to ``device``.
-
-        :param device: target device
-        :return: the detector
-        """
-        self._base.to(device)
-        return self
-
     def fit(self, data_loader: DataLoader) -> Self:
         """
         Fit the underlying Mahalanobis detector.
@@ -272,13 +258,11 @@ class MahalanobisODIN(GradientDetector):
             raise ModelNotSetException
         if not self._base._is_fitted():
             raise RequiresFittingException
-        device = self.device
-        if device is not None:
-            x = x.to(device)
-        x = self._odin_preprocess(x, x.device)
+        # the base detector sends the perturbed input to the encoder again
+        x = self._odin_preprocess(x)
         return self._base.predict(x)
 
-    def _odin_preprocess(self, x: Tensor, dev: str):
+    def _odin_preprocess(self, x: Tensor):
         """
         ODIN input preprocessing guided by Mahalanobis distance.
         """
@@ -290,8 +274,9 @@ class MahalanobisODIN(GradientDetector):
                 x = x.clone()
 
             with torch.enable_grad():
-                x = Variable(x, requires_grad=True)
-                features = self._base.encoder(x)
+                x = x.detach().requires_grad_(True)
+                features = self._base._call_producer(x)
+                self._base._check_device(("features", features), produced=True)
                 whitening, whitened_mu = self._base._whitening, self._base._whitened_mu
                 features = features.view(features.shape[0], -1).to(whitening.dtype)
                 distances = _squared_mahalanobis(features.detach(), whitening, whitened_mu)
@@ -307,9 +292,9 @@ class MahalanobisODIN(GradientDetector):
             for i, std in enumerate(self.norm_std):
                 gradient.index_copy_(
                     1,
-                    torch.LongTensor([i]).to(dev),
-                    gradient.index_select(1, torch.LongTensor([i]).to(dev)) / std,
+                    torch.tensor([i], device=x.device),
+                    gradient.index_select(1, torch.tensor([i], device=x.device)) / std,
                 )
-        perturbed_x = x.data - self.eps * gradient
+        perturbed_x = x.detach() - self.eps * gradient
 
         return perturbed_x

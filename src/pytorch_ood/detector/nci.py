@@ -81,8 +81,7 @@ class NCI(FeaturesDetector):
             If ``None``, all features are used.
         :return: self
         """
-        device = self.device or z.device
-        z = z.detach().to(device).float()
+        z = z.detach().float()
         self.global_mean = z.mean(dim=0)
         return self
 
@@ -106,10 +105,7 @@ class NCI(FeaturesDetector):
         if self.global_mean is None:
             raise RequiresFittingException()
 
-        device = self.device or features.device
-        features = features.detach().to(device).float()
-        self.head = self.head.to(device)
-        self.global_mean = self.global_mean.to(device)
+        features = features.detach().float()
 
         centered_features = features - self.global_mean
         predicted_class = self.head(features).argmax(dim=1)

@@ -2,11 +2,11 @@
 
 ..  autoclass:: pytorch_ood.detector.NNGuide
     :members:
+    :inherited-members:
 
 """
 
-import logging
-from typing import Callable, Optional, Union
+from typing import Callable, Optional
 
 import torch
 import torch.nn.functional as F
@@ -21,10 +21,8 @@ from ..api import (
     RequiresFittingException,
     Task,
 )
-from ..utils import apply_in_batches, extract_features
+from ..utils import apply_in_batches
 from ..utils.neighbors import NearestNeighborSearch, TorchNearestNeighbors, _check_k, _check_search
-
-log = logging.getLogger(__name__)
 
 
 class NNGuide(FeaturesDetector):
@@ -48,8 +46,11 @@ class NNGuide(FeaturesDetector):
     The paper builds the bank from a random subset of the training data (e.g. 1% for ImageNet),
     which you can do by fitting on a subset.
 
-    The neighbors are found by ``search``, which keeps the bank on the detector's device. For a
-    bank too large for the GPU, pin the search to the CPU, as in the example.
+    The neighbors are found by ``search``. ``fit(loader)`` leaves an unpinned bank where the model
+    returns its output; ``fit_features`` needs the features on the device of ``head`` and leaves
+    the bank there. A pinned search stays where it is, which is how to keep a bank too large for
+    the GPU on the CPU, as in the example. Features passed to ``predict_features`` have to be on
+    the device of ``head``, wherever the bank is.
 
     .. rubric:: Examples
 
@@ -80,6 +81,7 @@ class NNGuide(FeaturesDetector):
     )
 
     requires_fit = True
+    _head_names = ("head",)
 
     def __init__(
         self,
@@ -110,62 +112,55 @@ class NNGuide(FeaturesDetector):
         self.search = search
         self._is_fitted = False
 
-    def fit(self, data_loader: DataLoader, device=None) -> Self:
-        """
-        Extract features from the data loader and build the energy-scaled feature bank.
-
-        :param data_loader: data loader with ID training data
-        :param device: device for feature extraction. If ``None``, the detector device is used, else the
-            device of the encoder parameters, else ``cpu``.
-        :return: self
-        :raises ModelNotSetException: if no encoder was given
-        :raises ValueError: if the data contains fewer than :math:`k` ID samples
-        """
-        encoder = self._require_producer()
-        if device is None:
-            device = self.device
-            if device is None:
-                if isinstance(encoder, torch.nn.Module):
-                    device = next(encoder.parameters()).device
-                else:
-                    device = "cpu"
-                log.warning(f"No device given. Will use '{device}'.")
-
-        if isinstance(encoder, torch.nn.Module):
-            log.debug(f"Moving model to {device}")
-            encoder.to(device)
-
-        z, y = extract_features(model=encoder, data_loader=data_loader, device=device)
-        return self.fit_features(z, y)
-
     def fit_features(self, z: Tensor, labels: Tensor, batch_size: int = 4096) -> Self:
         """
-        Build the energy-scaled feature bank from pre-extracted features, on the device of ``z``,
-        and fit the search with it.
+        Build the energy-scaled feature bank from pre-extracted features and fit the search with
+        it. ``z`` has to be on the device of ``head``; the energies are computed in blocks of
+        ``batch_size``, which bounds the memory of the intermediate results. An unpinned search
+        stores the bank where ``z`` is.
 
         :param z: features of shape :math:`N \\times D`
         :param labels: class labels of shape :math:`N`; OOD samples (label below zero) are ignored
-        :param batch_size: number of samples processed at once; lower it to reduce peak GPU memory
+        :param batch_size: number of samples scored by ``head`` at once; lower it to reduce peak
+            memory
         :return: self
         :raise ValueError: if fewer than :math:`k` ID samples are given
         """
         _check_k(self.k, len(labels), "ID samples")
+        self._fit_bank(z, None, batch_size)
+        return self
 
-        device = self.device or z.device
-        z = z.detach()
+    def fit(self, data_loader: DataLoader) -> Self:
+        """
+        Extract the features of the ID samples of ``data_loader`` with the ``encoder`` and build
+        the bank from them. The features are collected on the CPU and sent to ``head`` in blocks,
+        so a search pinned to the CPU never holds them on the GPU; an unpinned search is moved to
+        the device of the model's output afterwards.
 
-        if isinstance(self.head, torch.nn.Module):
-            self.head.to(device)
+        :param data_loader: data loader yielding ``(x, y)`` batches
+        :return: the fitted detector
+        :raises ModelNotSetException: if the detector has no ``encoder``
+        :raises ValueError: if the loader contains fewer than :math:`k` in-distribution samples
+        """
+        self._require_producer()
+        z, y, fit_device = self._extract(data_loader)
+        _check_k(self.k, len(y), "ID samples")
+        self._fit_bank(z, fit_device)
+        self._components_to(fit_device)
+        return self
+
+    def _fit_bank(self, z: Tensor, block_device: Optional[torch.device], batch_size: int = 4096):
+        """
+        Fit the search with the energy-scaled bank of ``z``. The blocks of ``batch_size`` rows
+        are sent to ``block_device``, if given; the bank is collected on the device of ``z``.
+        """
 
         def scaled(z_batch: Tensor) -> Tensor:
             energy = torch.logsumexp(self.head(z_batch), dim=1)
             return F.normalize(z_batch, dim=1) * energy[:, None]
 
-        self.search.fit(apply_in_batches(scaled, z, batch_size, device))
-        self.search.to(device)  # no-op if pinned
+        self.search.fit(apply_in_batches(scaled, z.detach(), batch_size, block_device))
         self._is_fitted = True
-
-        return self
 
     @torch.no_grad()
     def predict_features(self, z: Tensor) -> Tensor:
@@ -181,12 +176,6 @@ class NNGuide(FeaturesDetector):
             raise RequiresFittingException()
         _check_k(self.k, self.search.n_samples, "fitted samples")
 
-        device = self.device or z.device
-        z = z.to(device)
-
-        if isinstance(self.head, torch.nn.Module):
-            self.head.to(device)
-
         energy = torch.logsumexp(self.head(z), dim=1)
         similarities, _ = self.search.search(F.normalize(z, dim=1), self.k)
         guidance = similarities.mean(dim=1)
@@ -194,10 +183,6 @@ class NNGuide(FeaturesDetector):
         # higher guidance * energy = more in-distribution, so negate for outlier score
         return -(guidance * energy)
 
-    def to(self, device: Union[str, torch.device]) -> Self:
-        """
-        Move the detector to ``device``, including the bank unless the search is pinned.
-        """
-        super().to(device)
+    def _components_to(self, device: torch.device) -> None:
+        # in place; a pinned search ignores it
         self.search.to(device)
-        return self

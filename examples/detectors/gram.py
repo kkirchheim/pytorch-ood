@@ -63,7 +63,6 @@ detector = Gram(
 )
 
 print("Fitting...")
-detector.to(device)
 detector.fit(train_loader)
 
 

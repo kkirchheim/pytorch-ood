@@ -88,14 +88,15 @@ class Residual(FeaturesDetector):
         :param encoder: feature encoder. Can be
             ``None`` when using ``fit_features(...)`` and ``predict_features(...)`` directly.
         :param d: dimensionality of the principal subspace
-        :param w: weights :math:`W` of the last layer of the network, of shape :math:`C \\times D`
-        :param b: biases :math:`b` of the last layer of the network, of shape :math:`C`
+        :param w: weights :math:`W` of the last layer of the network, of shape :math:`C \\times D`; a copy is stored
+        :param b: biases :math:`b` of the last layer of the network, of shape :math:`C`; a copy is stored
         """
         super(Residual, self).__init__()
         self.encoder = encoder
         self.d = d
-        w = w.detach().float()
-        b = b.detach().float()
+        # copies, so that later changes of the head do not alter the detector
+        w = w.detach().clone().float()
+        b = b.detach().clone().float()
         self.w = w  # (C, D)
         self.b = b  # (C,)
         dtype = _linalg_dtype(w.device)
@@ -103,14 +104,17 @@ class Residual(FeaturesDetector):
         #: orthonormal basis of the residual subspace, of shape :math:`D \\times (D - d)`
         self.residual_subspace: Optional[Tensor] = None
 
-    def _residual_norm(self, x: Tensor) -> Tensor:
+    def _residual_norm(self, x: Tensor, subspace: Optional[Tensor] = None) -> Tensor:
         """
         Projects centered features onto the residual subspace and returns the L2 norm.
 
         :param x: features of shape :math:`N \\times D`
+        :param subspace: residual subspace to use instead of the fitted one
         :return: residual norms of shape :math:`N`
         """
-        x_p_t = (x - self.u) @ self.residual_subspace  # (N, D-d)
+        if subspace is None:
+            subspace = self.residual_subspace
+        x_p_t = (x - self.u) @ subspace  # (N, D-d)
         return x_p_t.norm(dim=-1)  # (N,)
 
     def __repr__(self):
@@ -137,7 +141,7 @@ class Residual(FeaturesDetector):
         if self.residual_subspace is None:
             raise RequiresFittingException()
 
-        x = x.detach().to(self.w.device).float()
+        x = x.detach().float()
         return self._residual_norm(x)
 
     def fit_features(self, features: Tensor, labels: Tensor) -> Self:
@@ -148,9 +152,15 @@ class Residual(FeaturesDetector):
         :param labels: class labels of shape :math:`N`
         :return: self
         """
-        device = self.device or self.w.device
-        features = features.detach().to(device).float()
+        features = features.detach().float()
+        self.residual_subspace = self._fit_residual_subspace(features)
+        return self
 
+    def _fit_residual_subspace(self, features: Tensor) -> Tensor:
+        """
+        The residual subspace of ``features`` (already float32, on the device of the detector),
+        without touching the state of the detector.
+        """
         d = self.d
         if d >= features.shape[1]:  # d == D would leave an empty residual subspace
             d = features.shape[1] // 2
@@ -171,5 +181,4 @@ class Residual(FeaturesDetector):
         # to the *smallest* eigenvalues (i.e. directions least explained by the
         # training data).  With ascending eigh output these are the first columns.
         k = eig_vecs.shape[1] - d
-        self.residual_subspace = eig_vecs[:, :k].float().contiguous()  # (D, D-d)
-        return self
+        return eig_vecs[:, :k].float().contiguous()  # (D, D-d)

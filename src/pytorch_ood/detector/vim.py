@@ -91,7 +91,7 @@ class ViM(Residual):
         if self.residual_subspace is None or self.alpha is None:
             raise RequiresFittingException()
 
-        x = x.detach().to(self.w.device).float()
+        x = x.detach().float()
         logits = self._get_logits(x)  # (N, C)
         vlogit = self._residual_norm(x) * self.alpha  # (N,)
 
@@ -111,13 +111,14 @@ class ViM(Residual):
         :param labels: class labels of shape :math:`N`
         :return: self
         """
-        super(ViM, self).fit_features(features, labels)
-
-        features = features.detach().to(self.w.device).float()
+        features = features.detach().float()
+        residual_subspace = self._fit_residual_subspace(features)
         logits = self._get_logits(features)  # (N, C)
 
         log.info("Computing alpha ...")
-        vlogits = self._residual_norm(features)  # (N,)
-        self.alpha = (logits.max(dim=-1).values.mean() / vlogits.mean()).item()
-        log.info(f"{self.alpha=:.4f}")
+        vlogits = self._residual_norm(features, residual_subspace)  # (N,)
+        alpha = (logits.max(dim=-1).values.mean() / vlogits.mean()).item()
+        log.info(f"{alpha=:.4f}")
+        self.residual_subspace = residual_subspace
+        self.alpha = alpha
         return self

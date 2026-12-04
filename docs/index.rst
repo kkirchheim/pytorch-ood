@@ -139,9 +139,7 @@ evaluating a detector takes a few lines.
          trans = load_transform("wrn-40-2/cifar10/crossentropy")
 
          benchmark = CIFAR10_OpenOOD(root="data", transform=trans, download=True)
-         results = benchmark.evaluate(
-             [MaxSoftmax(model), EnergyBased(model)], device="cuda:0", cache=True
-         )
+         results = benchmark.evaluate([MaxSoftmax(model), EnergyBased(model)], cache=True)
 
          for row in results:  # one row per detector and OOD dataset
              print(row)

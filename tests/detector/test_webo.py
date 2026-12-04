@@ -19,3 +19,14 @@ from pytorch_ood.detector import WeightedEBO
 def test_matches_closed_form(logits, weights, expected):
     scores = WeightedEBO(None, torch.tensor(weights)).predict_logits(torch.tensor([logits]))
     torch.testing.assert_close(scores, torch.tensor([expected]))
+
+
+def test_weights_are_copied():
+    weights = torch.ones(1, 3)
+    logits = torch.tensor([[1.0, 2.0, 3.0]])
+    detector = WeightedEBO(None, weights)
+    expected = detector.predict_logits(logits)
+
+    weights.mul_(5)
+
+    torch.testing.assert_close(detector.predict_logits(logits), expected)

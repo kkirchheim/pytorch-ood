@@ -7,36 +7,33 @@
 
 import logging
 import math
+from contextlib import contextmanager
 from itertools import product
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 
+from .. import _device
+from .._device import Device
 from ..api import Detector, FeaturesDetector, GradientDetector, LogitsDetector
-from .utils import TensorBuffer, extract_features
+from .utils import _extract_outputs
 
 __all__ = ["GridSearch"]
 
 log = logging.getLogger(__name__)
 
 
-@torch.no_grad()
-def _extract_all(data_loader: DataLoader, producer, device: str):
-    """
-    Extract representations for *all* samples in a loader, keeping both ID and OOD.
-
-    Unlike :func:`pytorch_ood.utils.extract_features`, OOD samples are retained,
-    so the result can be scored against ID/OOD labels.
-    """
-    buffer = TensorBuffer(device="cpu")
-    for x, y in data_loader:
-        z = producer(x.to(device))
-        z = z.view(z.shape[0], -1)
-        buffer.append("z", z)
-        buffer.append("y", y)
-    return buffer.get("z"), buffer.get("y")
+@contextmanager
+def _out_of_memory_hint(
+    detector: Detector, method: str, device: torch.device, *the_set: Tensor
+) -> Iterator[None]:
+    """Re-raise an out-of-memory error with a hint on fitting large sets, as ``fit`` does."""
+    try:
+        yield
+    except torch.cuda.OutOfMemoryError as error:
+        raise _device.explain_out_of_memory(detector, device, the_set, error, method) from error
 
 
 class GridSearch:
@@ -65,7 +62,7 @@ class GridSearch:
     .. code-block:: python
 
         detector = ASH(backbone=..., head=...)  # ASH does not require fitting
-        search = GridSearch(detector, fit_loader=None, val_loader=val_loader, device="cuda:0")
+        search = GridSearch(detector, fit_loader=None, val_loader=val_loader)
         best = search.run()             # also leaves `detector` set to the best params
         print(best, search.best_score_)
 
@@ -80,7 +77,10 @@ class GridSearch:
         :class:`pytorch_ood.metrics.OODMetrics`.
     :param metric_name: key to read from the metric's ``compute()`` dict. Default ``"AUROC"``.
     :param higher_is_better: whether the metric should be maximized. Default ``True``.
-    :param device: device used for extraction and scoring
+    :param device: device to move the detector and its model to with
+        :meth:`Detector.to() <pytorch_ood.api.Detector.to>` before the search. By default, the
+        detector stays where it is: inputs are sent to its model, and it is fitted on the
+        device its model returns its outputs on.
     :raises ValueError: if the search space is empty (or contains a hyperparameter without
         candidate values)
     """
@@ -94,7 +94,7 @@ class GridSearch:
         metric=None,
         metric_name: str = "AUROC",
         higher_is_better: bool = True,
-        device: str = "cpu",
+        device: Optional[Device] = None,
     ):
         self.detector = detector
         self.fit_loader = fit_loader
@@ -154,7 +154,8 @@ class GridSearch:
         :raises ValueError: if a detector that requires fitting is given no
             ``fit_loader``, or if no candidate produced a finite score.
         """
-        self.detector.to(self.device)
+        if self.device is not None:
+            self.detector.to(self.device)
 
         # Make the resolved search space authoritative so set_hyperparameters accepts its
         # keys, whether the space came from the detector or the override argument.
@@ -174,18 +175,25 @@ class GridSearch:
             and getattr(self.detector, "model", None) is not None
         )
 
-        if cached_features:
-            producer = self.detector.encoder
-        elif cached_logits:
-            producer = self.detector.model
-        else:
-            producer = None
-
+        # The model outputs are extracted once and placed, with their labels, on the device the
+        # model returns them on, like in fit(loader). A detector whose state or head is elsewhere
+        # raises in fit_<kind> or predict_<kind>; nothing is moved for it.
         z_train = y_train = z_val = y_val = None
-        if producer is not None:
+        if cached_features or cached_logits:
+            name = "encoder" if cached_features else "model"
+            producer = getattr(self.detector, name)
+            cls = type(self.detector).__name__
             if self.detector.requires_fit:
-                z_train, y_train = extract_features(self.fit_loader, producer, self.device)
-            z_val, y_val = _extract_all(self.val_loader, producer, self.device)
+                z, y, device = _extract_outputs(
+                    self.fit_loader, producer, name, cls, False, self.device
+                )
+                method = self._fit_method(cached_features)
+                with _out_of_memory_hint(self.detector, method, device, z, y):
+                    z_train, y_train = z.to(device), y.to(device)
+            z, y, device = _extract_outputs(
+                self.val_loader, producer, name, cls, True, self.device
+            )
+            z_val, y_val = z.to(device), y.to(device)
 
         self.results_ = []
         for params in self._candidates():
@@ -217,17 +225,23 @@ class GridSearch:
         self._fit(cached_features, cached_logits, z_train, y_train)
         return self.best_params_
 
+    @staticmethod
+    def _fit_method(cached_features: bool) -> str:
+        return "fit_features" if cached_features else "fit_logits"
+
     def _fit(self, cached_features, cached_logits, z_train, y_train) -> None:
-        if not self.detector.requires_fit:
+        detector = self.detector
+        if not detector.requires_fit:
             return
-        if cached_features:
-            self.detector.fit_features(z_train, y_train)
-        elif cached_logits:
-            self.detector.fit_logits(z_train, y_train)
+        if cached_features or cached_logits:
+            method = self._fit_method(cached_features)
+            with _out_of_memory_hint(detector, method, z_train.device, z_train, y_train):
+                getattr(detector, method)(z_train, y_train)
         else:
-            self.detector.fit(self.fit_loader)
+            detector.fit(self.fit_loader)
 
     def _predict_score(self, cached_features, cached_logits, z_val, y_val) -> float:
+        """:param z_val: the cached validation set, on the device the model returned it on"""
         if cached_features:
             return self._score_or_nan(self.detector.predict_features(z_val), y_val)
 
@@ -237,7 +251,11 @@ class GridSearch:
         # Fallback: no caching possible, run the full pipeline per candidate.
         self.metric.reset()
         for x, y in self.val_loader:
-            scores = self.detector.predict(x.to(self.device))
+            if self.device is not None:
+                # detectors of the library send inputs to their model themselves; a detector
+                # that just calls its model relies on this
+                x = x.to(self.device)
+            scores = self.detector.predict(x)
             # Non-finite scores must not be scored: custom metrics may map them to a
             # spurious perfect value.
             if not torch.isfinite(scores).all():

@@ -59,6 +59,8 @@ class MCD(Detector):
         tasks={Task.CLASSIFICATION, Task.SEGMENTATION},
     )
 
+    _producer_name = "model"
+
     def __init__(
         self,
         model: Module,
@@ -191,10 +193,9 @@ class MCD(Detector):
             In ``mean`` mode, this is the negative maximum mean softmax
             probability, in ``var`` mode the variance averaged over classes.
         """
-        device = self.device
-        if device is not None:
-            x = x.to(device)
+        return self._call_producer(x, call=self._score)
 
+    def _score(self, x: Tensor) -> Tensor:
         if self.mode == "var":
             return MCD.run(self.model, x, self.n_samples, batch_norm=self.batch_norm)[1]
 

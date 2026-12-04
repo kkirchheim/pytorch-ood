@@ -73,9 +73,9 @@ model = load_model("wrn-40-2/cifar10/crossentropy").to(device)
 
 # %%
 # Stage 2: Create and fit detectors
-pnml = PNML(model.features, model.fc).to(device)
-msp = MaxSoftmax(model).to(device)
-energy = EnergyBased(model).to(device)
+pnml = PNML(model.features, model.fc)
+msp = MaxSoftmax(model)
+energy = EnergyBased(model)
 
 print("Fitting...")
 pnml.fit(train_loader)

@@ -7,10 +7,11 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from pytorch_ood.api import FeaturesDetector
+from pytorch_ood.api import Detector, DeviceMismatchError, FeaturesDetector
 from pytorch_ood.benchmark import Benchmark
 from pytorch_ood.benchmark import base as base_module
 from pytorch_ood.detector import EnergyBased, MahalanobisODIN, MaxSoftmax
+from tests.helpers import requires
 
 
 class ToyBenchmark(Benchmark):
@@ -396,3 +397,140 @@ def test_producer_without_weights_is_only_shared_within_one_call(wrap, tmp_path)
     benchmark.evaluate(detectors, **LOADER, **caching)
     assert len(calls) == 4
     assert not list(tmp_path.iterdir())
+
+
+# --- devices ------------------------------------------------------------------------------------
+
+
+def _toy_detectors(model):
+    """Without a device (MaxSoftmax), and with fitted state (Mahalanobis)."""
+    from pytorch_ood.detector import Mahalanobis
+
+    fit_loader = DataLoader(ToyBenchmark().train_set(), batch_size=2)
+    return [MaxSoftmax(model), Mahalanobis(model).fit(fit_loader)]
+
+
+def _cpu_results(**kwargs):
+    return ToyBenchmark().evaluate(
+        _toy_detectors(CountingLinear()), loader_kwargs={"batch_size": 2}, **kwargs
+    )
+
+
+def _assert_same_results(results, expected):
+    assert len(results) == len(expected)
+    for result, reference in zip(results, expected):
+        assert result.keys() == reference.keys()
+        for key, value in reference.items():
+            if isinstance(value, float):
+                assert result[key] == pytest.approx(value, abs=1e-5), key
+            else:
+                assert result[key] == value, key
+
+
+@requires(cuda=1)
+@pytest.mark.parametrize("cache", [False, True], ids=["raw", "cached"])
+def test_evaluate_leaves_detector_and_model_on_their_device(cache, accelerator):
+    model = CountingLinear().to(accelerator)
+    detectors = _toy_detectors(model)
+
+    results = ToyBenchmark().evaluate(detectors, loader_kwargs={"batch_size": 2}, cache=cache)
+
+    assert next(model.parameters()).device == accelerator
+    assert detectors[1].device == accelerator
+    _assert_same_results(results, _cpu_results(cache=cache))
+
+
+@requires(cuda=1)
+def test_evaluate_moves_detector_and_model_to_the_given_device(accelerator):
+    model = CountingLinear()
+    detectors = _toy_detectors(model)
+
+    results = ToyBenchmark().evaluate(
+        detectors, loader_kwargs={"batch_size": 2}, device=accelerator, cache=True
+    )
+
+    assert next(model.parameters()).device == accelerator
+    assert detectors[1].device == accelerator
+    _assert_same_results(results, _cpu_results(cache=True))
+
+
+@requires(cuda=1)
+def test_disk_cache_of_a_model_on_the_accelerator(accelerator, tmp_path):
+    on_disk = {"cache_dir": str(tmp_path), "cache_key": "toy"}
+    expected = _cpu_results()
+
+    for _ in range(2):  # the second run reads what the first one wrote
+        model = CountingLinear().to(accelerator)
+        results = ToyBenchmark().evaluate(
+            _toy_detectors(model), loader_kwargs={"batch_size": 2}, **on_disk
+        )
+        _assert_same_results(results, expected)
+        assert next(model.parameters()).device == accelerator
+
+
+@requires(cuda=1)
+def test_evaluate_scores_cached_outputs_on_the_given_device(accelerator, monkeypatch):
+    seen = []
+    predict_logits = MaxSoftmax.predict_logits
+
+    def spy(self, logits):
+        seen.append(logits.device)
+        return predict_logits(self, logits)
+
+    monkeypatch.setattr(MaxSoftmax, "predict_logits", spy)
+
+    ToyBenchmark().evaluate(
+        MaxSoftmax(CountingLinear()), loader_kwargs={"batch_size": 2}, device=accelerator
+    )
+    ToyBenchmark().evaluate(
+        MaxSoftmax(CountingLinear().to(accelerator)), loader_kwargs={"batch_size": 2}
+    )
+
+    assert seen == [accelerator, torch.device("cpu")]
+
+
+class WithHead(FeaturesDetector):
+    _head_names = ("head",)
+
+    def __init__(self, encoder, head):
+        self.encoder = encoder
+        self.head = head
+
+    def predict_features(self, z):
+        return -self.head(z).max(dim=1).values
+
+
+@requires(cuda=1)
+def test_cached_outputs_for_a_head_whose_device_cannot_be_read_need_the_device(accelerator):
+    """Such a detector has no device, so the cached outputs stay on the CPU unless ``device`` is
+    given; the head then fails with the explained error."""
+    head = nn.Linear(2, 2).to(accelerator)
+    detector = WithHead(CountingLinear().to(accelerator), lambda z: head(z))
+
+    with pytest.raises(DeviceMismatchError, match="`head`, whose device cannot be read"):
+        ToyBenchmark().evaluate(detector, **LOADER)
+
+    with pytest.warns(UserWarning, match="could not move `head`"):
+        results = ToyBenchmark().evaluate(detector, **LOADER, device=accelerator)
+    assert all(0 <= r["AUROC"] <= 1 for r in results)
+
+
+class CallsItsModel(Detector):
+    """A detector as a user may write it: it does not send its inputs to its model."""
+
+    def __init__(self, model):
+        self.model = model
+
+    def predict(self, x):
+        return -self.model(x).max(dim=1).values
+
+
+@requires(cuda=1)
+def test_evaluate_sends_inputs_to_the_given_device(accelerator):
+    detector = CallsItsModel(CountingLinear())
+
+    gpu = ToyBenchmark().evaluate(detector, loader_kwargs={"batch_size": 2}, device=accelerator)
+    cpu = ToyBenchmark().evaluate(CallsItsModel(CountingLinear()), loader_kwargs={"batch_size": 2})
+
+    assert next(detector.model.parameters()).device == accelerator
+    assert [r["AUROC"] for r in gpu] == pytest.approx([r["AUROC"] for r in cpu])

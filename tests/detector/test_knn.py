@@ -3,6 +3,7 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from pytorch_ood.detector import KNN
+from tests.helpers import requires
 
 
 def _kth_distance(z_train, z_test, k, normalize=True):
@@ -44,10 +45,14 @@ def test_zero_vectors_give_finite_scores():
     assert torch.isfinite(detector.predict_features(z_test)).all()
 
 
-def test_fit_features_moves_unpinned_reference_to_detector_device():
-    detector = KNN(torch.nn.Linear(4, 4).to("meta"), k=3)
+@requires(cuda=1)
+def test_fit_features_leaves_the_reference_set_where_it_is_given(accelerator: torch.device):
+    """KNN has no device: features on the CPU stay there, also with an encoder on the accelerator."""
+    detector = KNN(torch.nn.Linear(4, 4).to(accelerator), k=3)
+
     detector.fit_features(torch.randn(20, 4), torch.zeros(20, dtype=torch.long))
-    assert detector.search.reference.device.type == "meta"
+
+    assert detector.search.reference.device == torch.device("cpu")
 
 
 def test_sequential_encoder():

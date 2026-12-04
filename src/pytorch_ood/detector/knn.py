@@ -7,10 +7,11 @@
 
 """
 
-from typing import Callable, Optional, Union
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor
+from torch.utils.data import DataLoader
 from typing_extensions import Self
 
 from ..api import (
@@ -40,10 +41,12 @@ class KNN(FeaturesDetector):
 
     The neighbors are found by ``search``, by default an exact search with
     :class:`TorchNearestNeighbors <pytorch_ood.utils.TorchNearestNeighbors>`. That search keeps
-    the features of the :math:`N` fitted samples in memory (:math:`N \\times D` values) on the
-    detector's device, and :meth:`to` moves them. For a fitted set too large for the GPU, pin it
-    to the CPU with ``search=TorchNearestNeighbors(device="cpu")``; the search then runs on the
-    CPU.
+    the features of the :math:`N` fitted samples in memory (:math:`N \\times D` values):
+    :meth:`fit` leaves an unpinned reference set where the encoder returns its output.
+    :meth:`fit_features` leaves it where the features are given (KNN has no device of its own),
+    and :meth:`to` moves it. A pinned search stays where it is: for a fitted set too large for the
+    GPU, pin it to the CPU with ``search=TorchNearestNeighbors(device="cpu")``. Queries may be on
+    any device; the scores are returned on the device of the queries.
 
     The original paper found that using contrastive pre-training could increase the performance.
 
@@ -138,7 +141,8 @@ class KNN(FeaturesDetector):
 
     def fit_features(self, z: Tensor, labels: Tensor) -> Self:
         """
-        Fits the nearest-neighbor search. Ignores OOD inputs.
+        Fits the nearest-neighbor search. Ignores OOD inputs. The features may be on any device;
+        an unpinned search stores them where they are.
 
         :param z: features of shape :math:`N \\times D`
         :param labels: labels for features, shape :math:`N`
@@ -149,26 +153,31 @@ class KNN(FeaturesDetector):
         _check_k(self.k, len(labels), "ID samples")
 
         self.search.fit(self._prepare(z.detach()))
-        # an unpinned backend follows the detector, like its other state
-        device = self.device
-        if device is not None:
-            self.search.to(device)
         self._is_fitted = True
 
         return self
 
-    def to(self, device: Union[str, torch.device]) -> Self:
+    def fit(self, data_loader: DataLoader) -> Self:
         """
-        Move the detector's state to ``device``, including the fitted features of ``search``
-        unless the search is pinned to a device.
+        Extract the features of the ID samples of ``data_loader`` with the ``encoder`` and fit
+        the search with them. The features are collected on the CPU, so a search pinned to the
+        CPU never holds them on the GPU; an unpinned search is moved to the device of the
+        encoder's output afterwards.
 
-        :param device: target device, e.g. ``"cuda:0"`` or a :class:`torch.device`
-        :return: self
+        :param data_loader: data loader yielding ``(x, y)`` batches
+        :return: the fitted detector
+        :raises ModelNotSetException: if the detector has no ``encoder``
+        :raises ValueError: if the loader contains fewer than ``k`` in-distribution samples
         """
-        super().to(device)
-        # in place; the return value is not needed
-        self.search.to(device)
+        self._require_producer()
+        z, y, fit_device = self._extract(data_loader)
+        self.fit_features(z, y)
+        self._components_to(fit_device)
         return self
+
+    def _components_to(self, device: torch.device) -> None:
+        # in place; a pinned search ignores it
+        self.search.to(device)
 
     def _prepare(self, z: Tensor) -> Tensor:
         if not self.normalize:

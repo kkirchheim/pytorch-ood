@@ -4,11 +4,11 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from pytorch_ood.api import Detector, FeaturesDetector
+from pytorch_ood.api import Detector, DeviceMismatchError, FeaturesDetector
 from pytorch_ood.detector import GEN, KNN, ReAct
 from pytorch_ood.metrics import AUROC, FPRAtTPR, MetricCollection
 from pytorch_ood.utils import GridSearch
-from tests.helpers import ClassificationModel
+from tests.helpers import ClassificationModel, requires
 
 
 def _make_val_dataset(seed=123):
@@ -338,3 +338,176 @@ class TestGridSearchEdgeCases:
         with pytest.raises(ValueError) as ctx:
             search.run()
         assert "NOPE" in str(ctx.value)
+
+
+# --- devices ------------------------------------------------------------------------------------
+
+
+def _model() -> ClassificationModel:
+    torch.manual_seed(0)
+    return ClassificationModel().eval()
+
+
+def _knn_search(model, **kwargs) -> GridSearch:
+    g = torch.Generator().manual_seed(0)
+    fit = TensorDataset(torch.randn(60, 10, generator=g), torch.arange(60) % 3)
+    val = TensorDataset(
+        torch.cat([torch.randn(30, 10, generator=g), 4 + torch.randn(30, 10, generator=g)]),
+        torch.cat([torch.zeros(30, dtype=torch.long), -torch.ones(30, dtype=torch.long)]),
+    )
+    return GridSearch(
+        KNN(model.features),
+        DataLoader(fit, batch_size=20),
+        DataLoader(val, batch_size=20),
+        hyperparameter_space={"k": [3, 5]},
+        **kwargs,
+    )
+
+
+def _assert_same_search(search: GridSearch, expected: GridSearch):
+    assert search.best_params_ == expected.best_params_
+    assert search.best_score_ == pytest.approx(expected.best_score_, abs=1e-5)
+
+
+@requires(cuda=1)
+def test_search_leaves_detector_and_model_on_their_device(accelerator):
+    expected = _knn_search(_model())
+    expected.run()
+    model = _model().to(accelerator)
+    search = _knn_search(model)
+
+    search.run()
+
+    assert next(model.parameters()).device == accelerator
+    assert search.detector.search.reference.device == accelerator
+    _assert_same_search(search, expected)
+
+
+@requires(cuda=1)
+def test_search_moves_detector_and_model_to_the_given_device(accelerator):
+    expected = _knn_search(_model())
+    expected.run()
+    model = _model()
+    search = _knn_search(model, device=accelerator)
+
+    search.run()
+
+    assert next(model.parameters()).device == accelerator
+    assert search.detector.search.reference.device == accelerator
+    _assert_same_search(search, expected)
+
+
+@requires(cuda=1)
+def test_search_fits_a_detector_with_state_on_the_device_of_its_model(accelerator):
+    from pytorch_ood.detector import DICE
+
+    def search(model) -> GridSearch:
+        g = torch.Generator().manual_seed(0)
+        fit = TensorDataset(torch.randn(60, 10, generator=g), torch.arange(60) % 3)
+        val = TensorDataset(
+            torch.cat([torch.randn(30, 10, generator=g), 4 + torch.randn(30, 10, generator=g)]),
+            torch.cat([torch.zeros(30, dtype=torch.long), -torch.ones(30, dtype=torch.long)]),
+        )
+        head = model.classifier
+        detector = DICE(model.features, head.weight, head.bias, p=0.5)
+        return GridSearch(detector, DataLoader(fit, batch_size=20), DataLoader(val, batch_size=20))
+
+    expected = search(_model())
+    expected.run()
+    on_device = search(_model().to(accelerator))
+
+    on_device.run()
+
+    assert on_device.detector.device == accelerator
+    _assert_same_search(on_device, expected)
+
+
+def test_search_does_not_move_a_detector_that_is_elsewhere_than_the_model():
+    detector = _WeightedFeatureDetector()
+    detector.scale = torch.ones(1, device="meta")  # own state on another device
+    loader = DataLoader(_make_fit_dataset(), batch_size=64)
+
+    with pytest.raises(DeviceMismatchError, match="is on cpu, but .* computes on meta"):
+        GridSearch(detector, loader, DataLoader(_make_val_dataset(), batch_size=64)).run()
+
+    assert detector.scale.device == torch.device("meta")
+
+
+def test_search_explains_a_device_mismatch_in_the_model_call():
+    def fail(x):
+        raise RuntimeError("Expected all tensors to be on the same device, but found two")
+
+    detector = GEN(fail)
+
+    with pytest.raises(DeviceMismatchError, match="Calling `model` of GEN failed") as error:
+        GridSearch(detector, None, DataLoader(_make_val_dataset(), batch_size=64)).run()
+
+    assert "stayed on cpu: no device could be read from `model`" in str(error.value)
+
+
+@requires(cuda=1)
+def test_search_scores_cached_outputs_on_the_given_device(accelerator, monkeypatch):
+    """Without a device of its own, a detector scores the cached outputs where the model computed
+    them: on ``device`` if given, else where the model is."""
+    seen = []
+    predict_logits = GEN.predict_logits
+
+    def spy(self, logits):
+        seen.append(logits.device)
+        return predict_logits(self, logits)
+
+    monkeypatch.setattr(GEN, "predict_logits", spy)
+    g = torch.Generator().manual_seed(0)
+    x = torch.cat([torch.randn(20, 10, generator=g), 4 + torch.randn(20, 10, generator=g)])
+    y = torch.cat([torch.zeros(20, dtype=torch.long), -torch.ones(20, dtype=torch.long)])
+    val_loader = DataLoader(TensorDataset(x, y), batch_size=20)
+    space = {"gamma": [0.1, 0.5]}
+
+    GridSearch(
+        GEN(_model()), None, val_loader, hyperparameter_space=space, device=accelerator
+    ).run()
+    assert seen and set(seen) == {accelerator}
+
+    seen.clear()
+    GridSearch(GEN(_model().to(accelerator)), None, val_loader, hyperparameter_space=space).run()
+    assert seen and set(seen) == {accelerator}
+
+
+class _CallsItsModel(Detector):
+    """A detector as a user may write it: it does not send its inputs to its model."""
+
+    hyperparameter_space = {"t": [0.5, 1.0, 2.0]}
+
+    def __init__(self, model):
+        self.model = model
+        self.t = 1.0
+
+    def predict(self, x):
+        return -torch.logsumexp(self.model(x) / self.t, dim=1)
+
+
+@requires(cuda=1)
+def test_search_sends_inputs_to_the_given_device(accelerator):
+    def search(**kwargs):
+        torch.manual_seed(0)
+        detector = _CallsItsModel(ClassificationModel(num_inputs=2).eval())
+        loader = DataLoader(_make_val_dataset(), batch_size=64)
+        s = GridSearch(detector, None, loader, **kwargs)
+        s.run()
+        return s
+
+    on_accelerator, on_cpu = search(device=accelerator), search()
+
+    assert next(on_accelerator.detector.model.parameters()).device == accelerator
+    assert on_accelerator.best_params_ == on_cpu.best_params_
+    assert on_accelerator.best_score_ == pytest.approx(on_cpu.best_score_)
+
+    # cached outputs: a model whose device cannot be read gets its inputs on `device` too
+    model = ClassificationModel(num_inputs=2).eval().to(accelerator)
+    loader = DataLoader(_make_val_dataset(), batch_size=64)
+    with pytest.warns(UserWarning, match="could not move `model`"):
+        cached = GridSearch(GEN(lambda x: model(x)), None, loader, device=accelerator)
+        cached.run()
+    assert math.isfinite(cached.best_score_)
+    with pytest.raises(DeviceMismatchError, match="no device could be read from `model`"):
+        GridSearch(GEN(lambda x: model(x)), None, loader).run()

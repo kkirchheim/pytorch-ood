@@ -28,6 +28,7 @@ from torch.nn import Module
 from torch.utils.data import DataLoader
 from typing_extensions import Self
 
+from .. import _device
 from ..api import ModelModeException
 
 log = logging.getLogger(__name__)
@@ -592,21 +593,76 @@ def extract_features(
     :param model: callable mapping inputs to outputs, which are flattened per sample
     :param device: device used for calculations. If ``None``, inputs are not moved.
     :return: tuple ``(z, y)`` with the :math:`N \\times D` outputs and the :math:`N` labels of the
-        ID samples
+        ID samples, both on the CPU. Move them to the device of a detector before you pass them
+        to its ``fit_features`` or ``fit_logits``.
     :raises ValueError: if the loader contains no ID samples (labels :math:`\\geq 0`)
     """
-    # TODO: add option to buffer to GPU
     buffer = TensorBuffer()
 
     with torch.no_grad():
         for x, y in _id_batches(data_loader):
             z = model(x.to(device))
-            buffer.append("embedding", z.view(len(z), -1))  # flatten
+            buffer.append("embedding", z.reshape(len(z), -1))  # flatten
             buffer.append("label", y.to(device))
 
     z = buffer.get("embedding")
     y = buffer.get("label")
     return z, y
+
+
+def _extract_outputs(
+    data_loader: DataLoader,
+    producer: Callable[[Tensor], Tensor],
+    name: str,
+    cls: str,
+    keep_ood: bool,
+    device: Optional[_device.Device] = None,
+) -> Tuple[Tensor, Tensor, torch.device]:
+    """
+    The outputs of the producer of a detector for the samples of ``data_loader``, for the drivers
+    (benchmark, GridSearch). Inputs are sent to the device of ``producer``
+    (:func:`pytorch_ood._device.device_of`); if it cannot be read, to ``device``, and without one
+    they are not moved. A device mismatch in the call is explained.
+
+    :param producer: the ``model`` or ``encoder`` of the detector
+    :param name: the attribute that holds ``producer``, for error messages
+    :param cls: the name of the detector's class, for error messages
+    :param keep_ood: keep the OOD samples (labels below zero); otherwise they are dropped with a
+        warning, see :func:`_id_batches`
+    :param device: the ``device`` the user gave the driver, if any
+    :return: tuple ``(z, y, device)``: the outputs flattened per sample and their labels, both on
+        the CPU, and the device the producer returned its first output on
+    :raises ValueError: if OOD samples are dropped and no ID sample is left
+    """
+    target = _device.device_of(producer)
+    if target is not None:
+        why = f"the device of `{name}`"
+    elif device is not None:
+        target = torch.device(device)
+        why = f"the given `device`, as none could be read from `{name}`"
+    else:
+        why = f"no device could be read from `{name}`"
+    batches = data_loader if keep_ood else _id_batches(data_loader)
+    buffer = TensorBuffer(device="cpu")
+    output_device = None
+
+    with torch.no_grad():
+        for x, y in batches:
+            if target is not None:
+                x = x.to(target)
+            try:
+                z = producer(x)
+            except RuntimeError as error:
+                explained = _device.explain_call_error(error, cls, name, target, why, x.device)
+                if explained is None:
+                    raise
+                raise explained from error
+            if output_device is None:
+                output_device = z.device
+            buffer.append("z", z.reshape(len(z), -1))
+            buffer.append("y", y)
+
+    return buffer.get("z"), buffer.get("y"), output_device
 
 
 @torch.no_grad()

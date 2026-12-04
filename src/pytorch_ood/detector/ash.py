@@ -111,6 +111,8 @@ class ASH(FeatureMapsDetector):
         tasks={Task.CLASSIFICATION},
     )
 
+    _head_names = ("head",)
+
     variants = {
         "ash-s": ash_s,
         "ash-p": ash_p,

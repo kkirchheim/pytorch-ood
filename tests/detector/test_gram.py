@@ -2,6 +2,7 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from pytorch_ood.detector import Gram
+from tests.helpers import requires
 from tests.helpers.model import ConvClassifier
 
 
@@ -66,3 +67,24 @@ def test_score_direction():
         torch.cat([torch.zeros(100), -torch.ones(100)]),
     )
     assert metrics.compute()["AUROC"] > 0.95
+
+
+@requires(cuda=1)
+def test_fit_with_labels_on_the_accelerator(accelerator):
+    """The statistics are collected on the CPU, also from a loader that yields labels on the
+    accelerator, and placed on the device of the model."""
+    torch.manual_seed(123)
+    y = torch.cat([torch.zeros(50, dtype=torch.long), torch.ones(50, dtype=torch.long)])
+    x = torch.randn(size=(100, 3, 16, 16))
+    expected = InitGram().model.fit(DataLoader(TensorDataset(x, y), batch_size=16))
+
+    detector = InitGram().model
+    detector.head.load_state_dict(expected.head.state_dict())
+    detector.feature_layers[0].load_state_dict(expected.feature_layers[0].state_dict())
+    detector.to(accelerator)
+    detector.fit(DataLoader(TensorDataset(x, y.to(accelerator)), batch_size=16))
+
+    assert detector.device == accelerator
+    scores = detector(x)
+    assert scores.device == accelerator
+    torch.testing.assert_close(scores.cpu(), expected(x), rtol=1e-4, atol=1e-4)

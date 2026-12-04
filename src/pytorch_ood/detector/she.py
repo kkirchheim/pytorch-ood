@@ -13,7 +13,6 @@ from torch import Tensor
 from typing_extensions import Self
 
 from pytorch_ood.api import RequiresFittingException
-from pytorch_ood.utils import TensorBuffer
 
 from ..api import DetectorInfo, FeaturesDetector, ModelNotSetException, Paper, Task
 
@@ -46,6 +45,7 @@ class SHE(FeaturesDetector):
     )
 
     requires_fit = True
+    _head_names = ("head",)
 
     def __init__(self, encoder: Callable[[Tensor], Tensor], head: Callable[[Tensor], Tensor]):
         """
@@ -73,7 +73,6 @@ class SHE(FeaturesDetector):
             raise RequiresFittingException()
 
         y_hat = self.head(z).argmax(dim=1)
-        self.patterns = self.patterns.to(y_hat.device)
 
         scores = torch.sum(torch.mul(z, self.patterns[y_hat]), dim=1)
         return -scores
@@ -85,22 +84,15 @@ class SHE(FeaturesDetector):
         :param y: labels of shape (N,)
         :param batch_size: how many samples we process at a time
         """
-        device = self.device or z.device
-        buffer = TensorBuffer()
-
+        masks = []
         for start_idx in range(0, z.size(0), batch_size):
             end_idx = start_idx + batch_size
+            y_hat_batch = self.head(z[start_idx:end_idx]).argmax(dim=1)
+            masks.append(y_hat_batch == y[start_idx:end_idx])
 
-            z_batch = z[start_idx:end_idx].to(device)
-            y_batch = y[start_idx:end_idx].to(device)
-
-            y_hat_batch = self.head(z_batch).argmax(dim=1)
-
-            mask = y_hat_batch == y_batch
-            buffer.append("z", z_batch[mask])
-            buffer.append("y", y_hat_batch[mask])
-
-        return buffer["z"], buffer["y"]
+        # correct predictions: the predicted class is the label
+        mask = torch.cat(masks)
+        return z[mask], y[mask]
 
     def fit_features(self, z: Tensor, y: Tensor, batch_size: int = 1024) -> Self:
         """
@@ -114,18 +106,12 @@ class SHE(FeaturesDetector):
         :raises ValueError: if there are no ID samples, or a class has no correctly classified sample
         :raises AssertionError: if the labels of the ID samples do not cover the classes :math:`0, ..., K-1`
         """
-        device = self.device or z.device
-
-        y = y.to(device)
-        z = z.to(device)
         classes = y.unique()
 
         # make sure all classes are present
         assert len(classes) == classes.max().item() + 1
 
         z, y = self._filter_correct_predictions(z, y, batch_size=batch_size)
-        z = z.to(device)
-        y = y.to(device)
 
         m = []
         for clazz in classes:
@@ -133,7 +119,7 @@ class SHE(FeaturesDetector):
             if not idx.any():
                 raise ValueError(f"No correct predictions for class {clazz.item()}")
 
-            mav = z[idx].to(device).mean(dim=0)
+            mav = z[idx].mean(dim=0)
             m.append(mav)
 
         self.patterns = torch.stack(m)

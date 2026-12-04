@@ -46,7 +46,7 @@ benchmark = ImageNet_OpenOOD(
 with torch.no_grad():
     for detector_name, detector in detectors.items():
         print(f"> Evaluating {detector_name}")
-        res = benchmark.evaluate(detector, loader_kwargs=loader_kwargs, device=device)
+        res = benchmark.evaluate(detector, loader_kwargs=loader_kwargs)
         for r in res:
             r.update({"Detector": detector_name})
         results += res

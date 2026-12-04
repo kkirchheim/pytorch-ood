@@ -110,6 +110,8 @@ class SCALE(FeatureMapsDetector):
         ai_coded=True,
     )
 
+    _head_names = ("head",)
+
     #: Default search space for :class:`pytorch_ood.utils.GridSearch`, with fractions in :math:`[0, 1]`.
     # This matches the percentile sweep used by OpenOOD.
     hyperparameter_space = {

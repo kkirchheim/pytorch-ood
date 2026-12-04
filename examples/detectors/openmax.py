@@ -48,7 +48,6 @@ model = load_model("wrn-40-2/cifar10/crossentropy").to(device)
 # %%
 # Stage 2: Create and Fit OpenMax
 detector = OpenMax(model, tailsize=25, alpha=5, euclid_weight=0.5)
-detector.to(device)
 detector.fit(train_loader)
 
 # %%

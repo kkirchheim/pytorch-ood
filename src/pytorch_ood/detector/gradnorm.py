@@ -86,6 +86,8 @@ class GradNorm(GradientDetector):
         ai_coded=True,
     )
 
+    _producer_name = "model"
+
     def __init__(
         self,
         model: torch.nn.Module,
@@ -142,11 +144,8 @@ class GradNorm(GradientDetector):
             raise ModelNotSetException()
         _require_eval_mode(self.model, self)
 
-        x = x.to(self.device)
-
-        if _TORCH_FUNC_AVAILABLE:
-            return self._predict_batched(x)
-        return self._predict_sequential(x)
+        score = self._predict_batched if _TORCH_FUNC_AVAILABLE else self._predict_sequential
+        return self._call_producer(x, call=score)
 
     def _selected_params(self) -> Dict[str, Tensor]:
         selected = {n: p for n, p in self.model.named_parameters() if self.param_filter(n)}

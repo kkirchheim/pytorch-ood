@@ -5,6 +5,7 @@ instance is needed, for each exported detector class.
 
 import copy
 import inspect
+import re
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from pytorch_ood.api import (
     Detector,
+    DeviceMismatchError,
     FeatureMapsDetector,
     FeaturesDetector,
     GradientDetector,
@@ -65,6 +67,7 @@ from pytorch_ood.detector import (
     WeightedEBO,
     fDBD,
 )
+from pytorch_ood.utils import TorchNearestNeighbors
 from tests.helpers import requires
 from tests.helpers.components import DETECTORS
 from tests.helpers.detectors import DETECTOR_CASES, FIT_SEED, DetectorCase
@@ -335,20 +338,94 @@ def _assert_scores_on(scores: Tensor, device: torch.device):
     assert torch.isfinite(scores).all()
 
 
+def _held_tensors(
+    value, name: str = "", seen: Optional[set] = None
+) -> Iterator[Tuple[str, Tensor]]:
+    """Every tensor reachable from ``value``: tensors, the parameters and buffers of modules,
+    lists, tuples, dicts and nested detectors. Other objects, like searches and dataclasses, are
+    not entered."""
+    seen = set() if seen is None else seen
+    if id(value) in seen:
+        return
+    seen.add(id(value))
+    if isinstance(value, Tensor):
+        yield name, value
+    elif isinstance(value, nn.Module):
+        yield from (
+            (f"{name}.{n}", t) for n, t in [*value.named_parameters(), *value.named_buffers()]
+        )
+    elif isinstance(value, Detector):
+        yield from _held_tensors(vars(value), name, seen)
+    elif isinstance(value, dict):
+        for key, inner in value.items():
+            yield from _held_tensors(inner, f"{name}[{key!r}]", seen)
+    elif isinstance(value, (list, tuple)):
+        for i, inner in enumerate(value):
+            yield from _held_tensors(inner, f"{name}[{i}]", seen)
+
+
+def _assert_holds_only_tensors_on(detector: Detector, device: torch.device):
+    """Everything the detector holds is on ``device``, also if its ``device`` is ``None``."""
+    assert detector.device in (None, device)
+    wrong = {n: t.device for n, t in _held_tensors(detector) if t.device != device}
+    assert not wrong, wrong
+    # an unpinned search follows the detector
+    search = getattr(detector, "search", None)
+    if isinstance(search, TorchNearestNeighbors) and search.device is None:
+        found = None if search.reference is None else search.reference.device
+        assert found in (None, device), f"search.reference is on {found}"
+
+
 @requires(cuda=1)
 @pytest.mark.parametrize("case", _cases())
-def test_cpu_inputs_are_scored_on_the_device_of_the_detector(
+def test_cpu_inputs_are_sent_to_the_model(
     case: DetectorCase, seed: torch.Generator, accelerator: torch.device
 ):
     detector = _fitted(case, device=accelerator)
 
-    assert detector.device == accelerator
+    _assert_holds_only_tensors_on(detector, accelerator)
     _assert_scores_on(detector(_inputs(case, seed)), accelerator)
 
 
 @requires(cuda=1)
+@pytest.mark.parametrize("case", _cases())
+def test_fit_creates_state_on_the_device_of_the_model(
+    case: DetectorCase, seed: torch.Generator, accelerator: torch.device
+):
+    model = case.model().to(accelerator)
+    detector = _fitted(case, model=model)
+    scores = detector(_inputs(case, seed).to(accelerator))
+
+    _assert_holds_only_tensors_on(detector, accelerator)
+    _assert_scores_on(scores, accelerator)
+    # neither fit nor predict moved what belongs to the user
+    heads = [getattr(detector, n, None) for n in type(detector)._head_names]
+    for module in [model, *(h for h in heads if isinstance(h, nn.Module))]:
+        assert {p.device for p in module.parameters()} == {accelerator}
+
+
+def _on(value, device):
+    """A tensor, or a list of tensors, on ``device``."""
+    return [_on(v, device) for v in value] if isinstance(value, list) else value.to(device)
+
+
+def _assert_scored_only_on_the_device_of_the_detector(detector: Detector, predict, arguments):
+    """Arguments on the device of the detector are scored there, on another device they raise.
+    A detector without a device scores them where they are."""
+    device = detector.device
+    cpu = [_on(a, "cpu") for a in arguments]
+
+    if device is None:
+        _assert_scores_on(predict(*cpu), torch.device("cpu"))
+    else:
+        _assert_scores_on(predict(*(_on(a, device) for a in arguments)), device)
+        with pytest.raises(DeviceMismatchError):
+            predict(*cpu)
+
+
+@requires(cuda=1)
 @pytest.mark.parametrize("case", _cases(_produced))
-def test_cpu_representations_are_scored_on_the_device_of_the_detector(
+def test_representations_have_to_be_on_the_device_of_the_detector(
     case: DetectorCase, seed: torch.Generator, accelerator: torch.device
 ):
     detector = _fitted(case, device=accelerator)
@@ -356,7 +433,108 @@ def test_cpu_representations_are_scored_on_the_device_of_the_detector(
     with torch.no_grad():
         z = getattr(detector, representation.producer)(_inputs(case, seed).to(accelerator))
 
-    _assert_scores_on(getattr(detector, f"predict_{representation.kind}")(z.cpu()), accelerator)
+    _assert_scored_only_on_the_device_of_the_detector(
+        detector, getattr(detector, f"predict_{representation.kind}"), [z]
+    )
+
+
+@requires(cuda=1)
+@pytest.mark.parametrize("case", _cases(lambda cls: _produced(cls) and _fits(cls)))
+def test_fit_on_a_representation_creates_state_on_its_device(
+    case: DetectorCase, accelerator: torch.device
+):
+    detector = case.detector(case.model().to(accelerator))
+    representation = _produced(type(detector))
+    x, y = _concatenated(case.make_fit_loader())
+    with torch.no_grad():
+        z = getattr(detector, representation.producer)(x.to(accelerator))
+    fit = getattr(detector, f"fit_{representation.kind}")
+    if detector.device is not None:
+        with pytest.raises(DeviceMismatchError):
+            fit(z.cpu(), y.cpu())
+
+    fit(z, y.to(accelerator))
+
+    _assert_holds_only_tensors_on(detector, accelerator)
+
+
+def _close(actual: Tensor, expected: Tensor):
+    # float32 results of other devices round differently
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+
+
+@requires(cuda=1)
+@pytest.mark.parametrize("case", _cases(_deterministic))
+def test_to_moves_fitted_detectors_there_and_back(
+    case: DetectorCase, seed: torch.Generator, accelerator: torch.device
+):
+    detector = _fitted(case)
+    x = _inputs(case, seed)
+    expected = detector(x)
+
+    detector.to(accelerator)
+
+    _assert_holds_only_tensors_on(detector, accelerator)
+    _close(detector(x).cpu(), expected)  # raw inputs are sent to the model
+    detector.to("cpu")
+    _assert_holds_only_tensors_on(detector, torch.device("cpu"))
+    _close(detector(x), expected)
+
+
+def _is_elsewhere(detector: Detector, device: torch.device) -> bool:
+    """Whether the detector holds something, or its head is, on another device than ``device``."""
+    try:
+        return detector.device not in (None, device)
+    except DeviceMismatchError:
+        return True
+
+
+@requires(cuda=1)
+@pytest.mark.parametrize("case", _cases())
+def test_a_model_moved_after_fit_is_not_followed_by_the_detector(
+    case: DetectorCase, seed: torch.Generator, accelerator: torch.device
+):
+    """The tensors a detector holds were copied or created when it was built or fitted: a detector
+    that holds some does not follow a model that is moved later. It says so on ``predict``, and on
+    ``fit`` until it is moved too."""
+    model = case.model()
+    detector = _fitted(case, model=model)
+    model.to(accelerator)
+    elsewhere = _is_elsewhere(detector, accelerator)
+    x = _inputs(case, seed)
+
+    if elsewhere:
+        with pytest.raises(DeviceMismatchError):
+            detector(x)
+    else:  # nothing to follow: the raw input is sent to the model
+        _assert_scores_on(detector(x), accelerator)
+
+    if detector.requires_fit and elsewhere:
+        with pytest.raises(DeviceMismatchError, match=re.escape("detector.to(")):
+            detector.fit(case.make_fit_loader())
+    elif detector.requires_fit:
+        detector.fit(case.make_fit_loader())
+        _assert_scores_on(detector(x), accelerator)
+
+    detector.to(accelerator)
+
+    _assert_holds_only_tensors_on(detector, accelerator)
+    _assert_scores_on(detector(x), accelerator)
+    if detector.requires_fit:
+        detector.fit(case.make_fit_loader())
+        _assert_holds_only_tensors_on(detector, accelerator)
+        _assert_scores_on(detector(x), accelerator)
+
+
+@requires(cuda=1)
+def test_a_scalar_cpu_tensor_does_not_pin_the_detector_to_the_cpu(accelerator: torch.device):
+    detector = EnergyBased(None, t=torch.tensor(2.0))
+    logits = torch.randn(4, 3, generator=torch.Generator().manual_seed(0))
+
+    scores = detector.predict_logits(logits.to(accelerator))
+
+    _assert_scores_on(scores, accelerator)
+    torch.testing.assert_close(scores.cpu(), EnergyBased(None, t=2.0).predict_logits(logits))
 
 
 #: the arguments of ``predict_structured`` differ per detector
@@ -368,12 +546,14 @@ STRUCTURED_INPUTS = {
 
 @requires(cuda=1)
 @pytest.mark.parametrize("case", _cases(lambda cls: issubclass(cls, StructuredDetector)))
-def test_cpu_structured_inputs_are_scored_on_the_device_of_the_detector(
+def test_structured_inputs_have_to_be_on_the_device_of_the_detector(
     case: DetectorCase, accelerator: torch.device
 ):
     detector = _fitted(case, device=accelerator)
 
-    _assert_scores_on(detector.predict_structured(*STRUCTURED_INPUTS[case.name]()), accelerator)
+    _assert_scored_only_on_the_device_of_the_detector(
+        detector, detector.predict_structured, STRUCTURED_INPUTS[case.name]()
+    )
 
 
 # --- preconditions ------------------------------------------------------------------------------

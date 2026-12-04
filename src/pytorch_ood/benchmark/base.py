@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import ClassVar, Dict, List, Optional, Sequence, Sized, Tuple, Union, overload
 
 import torch
+from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 
+from pytorch_ood._device import Device
 from pytorch_ood.api import (
     BenchmarkInfo,
     Detector,
@@ -20,7 +22,7 @@ from pytorch_ood.api import (
     LogitsDetector,
 )
 from pytorch_ood.metrics import OODMetrics
-from pytorch_ood.utils import TensorBuffer
+from pytorch_ood.utils.utils import _extract_outputs
 
 _CACHE_VERSION = 2
 
@@ -106,14 +108,6 @@ class Benchmark(ABC):
         raise TypeError("detector must be a Detector or a sequence of Detector instances")
 
     @staticmethod
-    def _get_logits_producer(detector: LogitsDetector):
-        return getattr(detector, "model", None)
-
-    @staticmethod
-    def _get_features_producer(detector: FeaturesDetector):
-        return getattr(detector, "encoder", None)
-
-    @staticmethod
     def _producer_identity(producer, known: Dict) -> Optional[str]:
         """
         Digest of what determines the outputs of ``producer``: the class and method of its module,
@@ -175,43 +169,23 @@ class Benchmark(ABC):
 
         return payload
 
-    @staticmethod
-    def _extract_representation(
-        data_loader: DataLoader,
-        producer,
-        device: str,
-        representation: str,
-    ) -> Dict:
-        buffer = TensorBuffer(device="cpu")
-
-        with torch.no_grad():
-            for x, y in data_loader:
-                x = x.to(device)
-                z = producer(x)
-                z = z.view(z.shape[0], -1)
-                buffer.append(representation, z)
-                buffer.append("label", y)
-
-        return {
-            representation: buffer.get(representation),
-            "label": buffer.get("label"),
-        }
-
     def _get_representation_cache(
         self,
         split: str,
         dataset_name: str,
         representation: str,
-        producer,
+        detector: Detector,
         data_loader: DataLoader,
-        device: str,
         cache: bool,
         cache_dir: Optional[str],
         cache_key: Optional[str],
         local_cache: Dict,
         identities: Dict,
+        device: Optional[Device] = None,
     ) -> Dict:
         self._ensure_cache_state()
+        name = "model" if representation == "logits" else "encoder"
+        producer = getattr(detector, name)
         # a bound method is a new object on every access, so its id says nothing: use its parts
         owner = getattr(producer, "__self__", producer)
         local_key = (representation, id(owner), getattr(producer, "__func__", None))
@@ -252,12 +226,12 @@ class Benchmark(ABC):
         payload = None if path is None else self._load_disk_cache(path, entry, num_samples)
 
         if payload is None:
-            data = self._extract_representation(
-                data_loader=data_loader,
-                producer=producer,
-                device=device,
-                representation=representation,
+            # inputs are sent to the device of the producer, else to `device`; the outputs are
+            # kept on the CPU
+            z, y, _ = _extract_outputs(
+                data_loader, producer, name, type(detector).__name__, keep_ood=True, device=device
             )
+            data = {representation: z, "label": y}
             payload = {"data": data}
             if path is not None:
                 payload["metadata"] = {
@@ -293,30 +267,49 @@ class Benchmark(ABC):
         return True
 
     @staticmethod
-    def _evaluate_raw(detector: Detector, data_loader: DataLoader, device: str) -> Dict:
+    def _evaluate_raw(
+        detector: Detector, data_loader: DataLoader, device: Optional[Device]
+    ) -> Dict:
         metrics = OODMetrics()
 
         for x, y in data_loader:
-            y = y.to(device)
-            scores = detector(x.to(device))
+            if device is not None:
+                # detectors of the library send inputs to their model themselves; a detector
+                # that just calls its model relies on this
+                x = x.to(device)
+            scores = detector(x)
             metrics.update(scores, y.to(scores.device))
 
         return metrics.compute()
 
     @staticmethod
-    def _evaluate_logits(detector: LogitsDetector, payload: Dict) -> Dict:
+    def _on_target(detector: Detector, cached: Tensor, device: Optional[Device]) -> Tensor:
+        """
+        A copy of a cached representation on the detector's device, else on ``device``, else the
+        cached tensor itself, on the CPU. Not on the device the model returned it on: with a hit
+        in the disk cache, the model was not called, and the result must not depend on that.
+        """
+        target = detector.device
+        if target is None:
+            target = device
+        return cached if target is None else cached.to(target)
+
+    def _evaluate_logits(
+        self, detector: LogitsDetector, payload: Dict, device: Optional[Device]
+    ) -> Dict:
         metrics = OODMetrics()
-        logits = payload["data"]["logits"]
+        logits = self._on_target(detector, payload["data"]["logits"], device)
         labels = payload["data"]["label"]
         scores = detector.predict_logits(logits)
         predictions = logits.argmax(dim=1).to(scores.device)
         metrics.update(scores, labels.to(scores.device), predictions)
         return metrics.compute()
 
-    @staticmethod
-    def _evaluate_features(detector: FeaturesDetector, payload: Dict) -> Dict:
+    def _evaluate_features(
+        self, detector: FeaturesDetector, payload: Dict, device: Optional[Device]
+    ) -> Dict:
         metrics = OODMetrics()
-        features = payload["data"]["features"]
+        features = self._on_target(detector, payload["data"]["features"], device)
         labels = payload["data"]["label"]
         scores = detector.predict_features(features)
         metrics.update(scores, labels.to(scores.device))
@@ -327,49 +320,48 @@ class Benchmark(ABC):
         detector: Detector,
         dataset_name: str,
         data_loader: DataLoader,
-        device: str,
+        device: Optional[Device],
         cache: bool,
         cache_dir: Optional[str],
         cache_key: Optional[str],
         local_cache: Dict,
         identities: Dict,
     ) -> Dict:
-        detector = detector.to(device)
+        if device is not None:
+            detector.to(device)
 
         if self._supports_cached_logits(detector):
-            producer = self._get_logits_producer(detector)
             payload = self._get_representation_cache(
                 split="eval",
                 dataset_name=dataset_name,
                 representation="logits",
-                producer=producer,
+                detector=detector,
                 data_loader=data_loader,
-                device=device,
                 cache=cache,
                 cache_dir=cache_dir,
                 cache_key=cache_key,
                 local_cache=local_cache,
                 identities=identities,
+                device=device,
             )
-            return self._evaluate_logits(detector, payload)
+            return self._evaluate_logits(detector, payload, device)
 
         if self._supports_cached_features(detector):
-            producer = self._get_features_producer(detector)
-            if producer is not None:
+            if getattr(detector, "encoder", None) is not None:
                 payload = self._get_representation_cache(
                     split="eval",
                     dataset_name=dataset_name,
                     representation="features",
-                    producer=producer,
+                    detector=detector,
                     data_loader=data_loader,
-                    device=device,
                     cache=cache,
                     cache_dir=cache_dir,
                     cache_key=cache_key,
                     local_cache=local_cache,
                     identities=identities,
+                    device=device,
                 )
-                return self._evaluate_features(detector, payload)
+                return self._evaluate_features(detector, payload, device)
 
         return self._evaluate_raw(detector, data_loader, device)
 
@@ -378,7 +370,7 @@ class Benchmark(ABC):
         self,
         detector: Detector,
         loader_kwargs: Optional[Dict] = None,
-        device: str = "cpu",
+        device: Optional[Device] = None,
         cache: bool = False,
         cache_dir: Optional[str] = None,
         cache_key: Optional[str] = None,
@@ -389,7 +381,7 @@ class Benchmark(ABC):
         self,
         detector: Sequence[Detector],
         loader_kwargs: Optional[Dict] = None,
-        device: str = "cpu",
+        device: Optional[Device] = None,
         cache: bool = False,
         cache_dir: Optional[str] = None,
         cache_key: Optional[str] = None,
@@ -399,7 +391,7 @@ class Benchmark(ABC):
         self,
         detector: Union[Detector, Sequence[Detector]],
         loader_kwargs: Optional[Dict] = None,
-        device: str = "cpu",
+        device: Optional[Device] = None,
         cache: bool = False,
         cache_dir: Optional[str] = None,
         cache_key: Optional[str] = None,
@@ -422,17 +414,21 @@ class Benchmark(ABC):
 
         Only logits detectors (using ``model``) and pooled-feature detectors (using
         ``encoder``) can reuse cached representations; all other detectors run the full
-        pipeline. Detectors are not fitted by this method, call ``fit()`` beforehand. They are
-        moved to ``device``. This method does not change the train or eval mode of their
-        ``model``, ``encoder`` or ``backbone``, and warns once per benchmark if one of them is in
-        training mode. The metrics are those computed by
+        pipeline. Detectors are not fitted by this method, call ``fit()`` beforehand. They stay
+        on their device, unless ``device`` is given. This method does not change the train or
+        eval mode of their ``model``, ``encoder`` or ``backbone``, and warns once per benchmark
+        if one of them is in training mode. The metrics are those computed by
         :class:`~pytorch_ood.metrics.OODMetrics`. Each OOD dataset in ``ood_names`` is evaluated
         together with the ID test data.
 
         :param detector: detector instance or a sequence of detectors
         :param loader_kwargs: keyword arguments for :class:`torch.utils.data.DataLoader`, e.g.
             ``{"batch_size": 128}``. Without a ``batch_size``, samples are processed one at a time.
-        :param device: device to move inputs and detectors to
+        :param device: device to move the detectors and their models to with
+            :meth:`Detector.to() <pytorch_ood.api.Detector.to>`. By default, they stay where
+            they are: inputs are sent to the model of each detector, and cached model outputs
+            to the device of the detector. A detector without a device scores them on the CPU, or
+            on ``device`` if it is given.
         :param cache: keep the model outputs on the benchmark instance for later calls
         :param cache_dir: optional directory for file-backed caches. Requires ``cache_key``,
             otherwise a warning is issued and ``cache_dir`` is ignored.

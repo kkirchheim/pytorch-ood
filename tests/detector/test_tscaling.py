@@ -25,4 +25,11 @@ def test_fit_recovers_the_calibrating_temperature(t: float):
 
     detector = TemperatureScaling(None).fit_logits(logits, y)
 
-    assert detector.t.item() == pytest.approx(t, rel=0.05)
+    assert isinstance(detector.t, float)
+    assert detector.t == pytest.approx(t, rel=0.05)
+
+
+def test_temperature_is_one_until_fit():
+    detector = TemperatureScaling(None)
+    assert detector.t == 1.0
+    assert detector.device is None

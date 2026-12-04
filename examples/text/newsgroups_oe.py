@@ -213,7 +213,6 @@ print(f"> Fitting {len(detectors)} detectors")
 
 for name, detector in detectors.items():
     print(f"--> Fitting {name}")
-    detector.to(device)
     detector.fit(loader_train)
 
 # %% Evaluate

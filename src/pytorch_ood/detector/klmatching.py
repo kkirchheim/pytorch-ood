@@ -78,17 +78,16 @@ class KLMatching(LogitsDetector):
         :param labels: labels of shape :math:`N`; samples with labels :math:`< 0` are ignored
         :return: the fitted detector
         """
-        device = self.device or logits.device
-        logits = logits.to(device)
         probabilities = logits.softmax(dim=1)
         predictions = probabilities.argmax(dim=1)
 
-        self.dists = ParameterDict()
+        dists = ParameterDict()
         for k in predictions.unique():
             log.debug(f"Fitting class {k}")
             d_k = probabilities[predictions == k].mean(dim=0)
-            self.dists[str(k.item())] = Parameter(d_k, requires_grad=False)
+            dists[str(k.item())] = Parameter(d_k, requires_grad=False)
 
+        self.dists = dists
         return self
 
     def predict_logits(self, logits: Tensor) -> Tensor:
@@ -109,7 +108,7 @@ class KLMatching(LogitsDetector):
         :param p: probabilities predicted by the model, shape :math:`B \\times C`
         :return: outlier scores of shape :math:`B`
         """
-        dists = torch.stack([d.to(p.device, p.dtype) for d in self.dists.values()])  # K x C
+        dists = torch.stack([d.to(p.dtype) for d in self.dists.values()])  # K x C
         # KL[p || d_k] = sum p log p - sum p log d_k for every input and fitted class, B x K.
         # 0 log 0 = 0; log 0 is replaced by the lowest finite value, so that probabilities of 0
         # contribute nothing and positive ones where d_k is 0 give a (near) infinite divergence.

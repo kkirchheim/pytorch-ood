@@ -93,13 +93,3 @@ Its documentation describes how it treats batch normalization.
 :class:`GradUncertainty <pytorch_ood.detector.GradUncertainty>` cannot work with a model in training mode.
 They raise :class:`ModelModeException <pytorch_ood.api.ModelModeException>` if the model or one of its
 submodules is in training mode.
-
-
-Other design features
-========================
-We aim to make usage user-friendly.
-Sometimes, this comes at the price of performance.
-
-In some cases, we might, for example, move tensors from one device to another so that computations
-do not throw exceptions because of a device mismatch. While letting users manage tensor device placement on their own could lead to
-better performance, it would place more burden on them.

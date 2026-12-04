@@ -74,7 +74,6 @@ search = GridSearch(
     fit_loader=fit_loader,
     val_loader=val_loader,
     hyperparameter_space={"k": [1, 5, 10, 50, 100]},
-    device=device,
 )
 best = search.run()
 

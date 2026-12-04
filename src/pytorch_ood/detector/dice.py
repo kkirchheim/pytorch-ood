@@ -70,16 +70,16 @@ class DICE(FeaturesDetector):
         """
         :param encoder: feature encoder. Can be ``None`` when using
             ``fit_features(...)`` and ``predict_features(...)`` directly.
-        :param w: weights of last layer, shape :math:`C \\times D`
-        :param b: bias of last layer, shape :math:`C`
+        :param w: weights of last layer, shape :math:`C \\times D`; a copy is stored
+        :param b: bias of last layer, shape :math:`C`; a copy is stored
         :param p: fraction in :math:`[0, 1]` of the weight contributions (mean ID activation times weight) that
             are masked out, starting from the smallest
         :param detector: maps the logits of the masked head to outlier scores. Default is
             :meth:`EnergyBased.score <pytorch_ood.detector.EnergyBased.score>`.
         """
         self.encoder = encoder
-        self.weight = w.detach().cpu()
-        self.bias = b.detach().cpu()
+        self.weight = w.detach().clone()
+        self.bias = b.detach().clone()
         self.p = _check_fraction("p", p)
         self.detector = detector or EnergyBased.score
 
@@ -98,10 +98,7 @@ class DICE(FeaturesDetector):
         if self.masked_w is None:
             raise RequiresFittingException()
 
-        vote = x[:, None, :] * self.masked_w.to(x.device)
-        output = vote.sum(2) + self.bias.to(x.device)
-        score = self.detector(output)
-        return score
+        return self.detector(x @ self.masked_w.T + self.bias)
 
     def fit_features(self, z: Tensor, y: Tensor) -> Self:
         """
@@ -112,17 +109,16 @@ class DICE(FeaturesDetector):
         :return: the fitted detector
         :raises ValueError: if ``y`` contains no in-distribution samples
         """
-        device = self.device or z.device
-        z = z.detach().to(device).float()
-        weight = self.weight.detach().to(device).float()
+        z = z.detach().float()
+        weight = self.weight.detach().float()
 
-        self.mean_activation = z.mean(dim=0)
+        mean_activation = z.mean(dim=0)
 
-        contrib = self.mean_activation[None, :] * weight
-        self.threshold = torch.quantile(
-            contrib.flatten(), torch.tensor(self.p, device=device)
-        ).item()
-        log.info(f"Threshold is {self.threshold:.2f}")
-        self.masked_w = torch.where(contrib > self.threshold, weight, 0)
+        contrib = mean_activation[None, :] * weight
+        threshold = torch.quantile(contrib.flatten(), torch.tensor(self.p, device=z.device)).item()
+        log.info(f"Threshold is {threshold:.2f}")
+        self.mean_activation = mean_activation
+        self.threshold = threshold
+        self.masked_w = torch.where(contrib > threshold, weight, 0)
         self._is_fitted = True
         return self

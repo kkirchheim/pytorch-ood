@@ -122,6 +122,8 @@ class ODIN(GradientDetector):
         "eps": [0.0014, 0.0028],
     }
 
+    _producer_name = "model"
+
     def __init__(
         self,
         model: Module,
@@ -160,17 +162,16 @@ class ODIN(GradientDetector):
         :return: negative maximum softmax probability at temperature :math:`T` of the perturbed
             inputs, shape :math:`B`
         """
-        device = self.device
-        if device is not None:
-            x = x.to(device)
-
-        x_hat = odin_preprocessing(
-            model=self.model,
-            x=x,
-            eps=self.eps,
-            criterion=self.criterion,
-            temperature=self.temperature,
-            norm_std=self.norm_std,
+        x_hat = self._call_producer(
+            x,
+            call=lambda x_: odin_preprocessing(
+                model=self.model,
+                x=x_,
+                eps=self.eps,
+                criterion=self.criterion,
+                temperature=self.temperature,
+                norm_std=self.norm_std,
+            ),
         )
         with torch.no_grad():
             logits = self.model(x_hat) / self.temperature

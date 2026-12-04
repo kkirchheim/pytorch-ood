@@ -39,3 +39,15 @@ def test_ill_conditioned_features_match_float64_reference():
     expected = torch.log(terms.sum(dim=1)) / torch.log(torch.tensor(float(c), dtype=torch.float64))
 
     torch.testing.assert_close(scores.double(), expected, rtol=1e-4, atol=1e-5)
+
+
+def test_predict_does_not_change_the_detector():
+    torch.manual_seed(0)
+    z = torch.randn(30, 6)
+    detector = PNML(encoder=None, head=torch.nn.Linear(6, 3)).fit_features(
+        z, torch.zeros(30).long()
+    )
+    before = {k: v for k, v in vars(detector).items()}
+    detector.predict_features(z)
+    assert vars(detector).keys() == before.keys()
+    assert all(vars(detector)[k] is v for k, v in before.items())

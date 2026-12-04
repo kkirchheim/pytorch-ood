@@ -1,7 +1,8 @@
+import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from pytorch_ood.detector import ViM
+from pytorch_ood.detector import Residual, ViM
 from tests.helpers import ClassificationModel, requires
 
 
@@ -39,3 +40,17 @@ def test_device_follows_the_tensors_given_to_the_constructor(accelerator: torch.
 
     assert detector.residual_subspace.device == accelerator
     assert detector(torch.randn(8, 10, device=accelerator)).device == accelerator
+
+
+@pytest.mark.parametrize("cls", [ViM, Residual])
+def test_weights_are_copied(cls, seed: torch.Generator):
+    w = torch.randn(3, 8, generator=seed)
+    b = torch.randn(3, generator=seed)
+    expected = w.clone(), b.clone()
+    detector = cls(None, d=2, w=w, b=b)
+
+    w.add_(1)
+    b.add_(1)
+
+    torch.testing.assert_close(detector.w, expected[0])
+    torch.testing.assert_close(detector.b, expected[1])
