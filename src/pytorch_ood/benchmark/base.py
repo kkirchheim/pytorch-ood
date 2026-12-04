@@ -181,6 +181,7 @@ class Benchmark(ABC):
         cache_key: Optional[str],
         local_cache: Dict,
         identities: Dict,
+        device: Optional[Device] = None,
     ) -> Dict:
         self._ensure_cache_state()
         name = "model" if representation == "logits" else "encoder"
@@ -225,9 +226,10 @@ class Benchmark(ABC):
         payload = None if path is None else self._load_disk_cache(path, entry, num_samples)
 
         if payload is None:
-            # inputs are sent to the device of the producer; the outputs are kept on the CPU
+            # inputs are sent to the device of the producer, else to `device`; the outputs are
+            # kept on the CPU
             z, y, _ = _extract_outputs(
-                data_loader, producer, name, type(detector).__name__, keep_ood=True
+                data_loader, producer, name, type(detector).__name__, keep_ood=True, device=device
             )
             data = {representation: z, "label": y}
             payload = {"data": data}
@@ -340,6 +342,7 @@ class Benchmark(ABC):
                 cache_key=cache_key,
                 local_cache=local_cache,
                 identities=identities,
+                device=device,
             )
             return self._evaluate_logits(detector, payload, device)
 
@@ -356,6 +359,7 @@ class Benchmark(ABC):
                     cache_key=cache_key,
                     local_cache=local_cache,
                     identities=identities,
+                    device=device,
                 )
                 return self._evaluate_features(detector, payload, device)
 

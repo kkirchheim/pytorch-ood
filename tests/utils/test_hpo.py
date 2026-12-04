@@ -501,3 +501,13 @@ def test_search_sends_inputs_to_the_given_device(accelerator):
     assert next(on_accelerator.detector.model.parameters()).device == accelerator
     assert on_accelerator.best_params_ == on_cpu.best_params_
     assert on_accelerator.best_score_ == pytest.approx(on_cpu.best_score_)
+
+    # cached outputs: a model whose device cannot be read gets its inputs on `device` too
+    model = ClassificationModel(num_inputs=2).eval().to(accelerator)
+    loader = DataLoader(_make_val_dataset(), batch_size=64)
+    with pytest.warns(UserWarning, match="could not move `model`"):
+        cached = GridSearch(GEN(lambda x: model(x)), None, loader, device=accelerator)
+        cached.run()
+    assert math.isfinite(cached.best_score_)
+    with pytest.raises(DeviceMismatchError, match="no device could be read from `model`"):
+        GridSearch(GEN(lambda x: model(x)), None, loader).run()

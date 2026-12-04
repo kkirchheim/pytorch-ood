@@ -184,11 +184,15 @@ class GridSearch:
             producer = getattr(self.detector, name)
             cls = type(self.detector).__name__
             if self.detector.requires_fit:
-                z, y, device = _extract_outputs(self.fit_loader, producer, name, cls, False)
+                z, y, device = _extract_outputs(
+                    self.fit_loader, producer, name, cls, False, self.device
+                )
                 method = self._fit_method(cached_features)
                 with _out_of_memory_hint(self.detector, method, device, z, y):
                     z_train, y_train = z.to(device), y.to(device)
-            z, y, device = _extract_outputs(self.val_loader, producer, name, cls, True)
+            z, y, device = _extract_outputs(
+                self.val_loader, producer, name, cls, True, self.device
+            )
             z_val, y_val = z.to(device), y.to(device)
 
         self.results_ = []

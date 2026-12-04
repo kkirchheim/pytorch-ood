@@ -185,9 +185,21 @@ def single_device(detector: "Detector", found: Sequence[_Source]) -> Optional[to
             f"{_describe(found)}\n"
             "Tensors held by the detector were copied when it was built or created by fit(), "
             "so they do not follow a model that is moved later. "
-            "Move everything with detector.to(device)."
+            f"{_move_everything(detector, found)}"
         )
     return devices.pop() if devices else None
+
+
+def _move_everything(detector: "Detector", found: Sequence[_Source]) -> str:
+    """The fix for state on several devices. It names the device of the head or, without one, of
+    the producer: ``to()`` moves them too, so another target would move the model of the user."""
+    heads = {s.device for s in found if s.head}
+    read = _read_device(getattr(detector, _declared(detector)[0] or "", None))
+    if len(heads) == 1:
+        return f"Move the detector to its head with detector.to({str(heads.pop())!r})."
+    if not heads and read is not None:
+        return f"Move the detector to its model with detector.to({str(read[0])!r})."
+    return "Move everything with detector.to(device); this also moves the model and head."
 
 
 # -- checking representations ---------------------------------------------------------------

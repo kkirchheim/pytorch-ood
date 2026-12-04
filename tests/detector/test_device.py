@@ -167,7 +167,11 @@ def _nested_and_containers():
     "build, named",
     [
         (_two_tensors, ["weight: cpu", "mu: meta"]),
-        (_tensor_and_head, ["head: cpu (your head", "mu: meta (held by the detector"]),
+        (
+            _tensor_and_head,
+            # the fix names the device of the head: another target would move it
+            ["head: cpu (your head", "mu: meta (held by the detector", "detector.to('cpu')"],
+        ),
         (_nested_and_containers, ["inner.weight: meta", "stats[0]['a']: cpu"]),
     ],
     ids=["two tensors", "tensor and head", "nested detector and containers"],
