@@ -65,23 +65,6 @@ class WithHead(FeaturesDetector):
         return -self.head(z).max(dim=1).values
 
 
-class Streaming(Centroid):
-    """Takes its fit data on any device."""
-
-    _fit_accepts_any_device = True
-    _head_names = ("head",)
-
-    def __init__(self, encoder, head=None):
-        super().__init__(encoder)
-        self.head = head
-        self.seen_on = None
-
-    def fit_features(self, z, y):
-        self.seen_on = z.device
-        self.mu = z.mean(dim=0)
-        return self
-
-
 class Layers(StructuredDetector):
     def __init__(self):
         self.mu = [torch.zeros(3), torch.zeros(3)]
@@ -392,70 +375,19 @@ def test_device_error_in_a_model_call_says_where_the_inputs_were_sent(own_code):
     assert isinstance(error.value.__cause__, RuntimeError)
 
 
-def _on(device):
-    return torch.randn(4, 3, device=device), torch.zeros(4, device=device)
-
-
-def _stale_state(model, accelerator):
-    # no device can be read from the head or the model, and the state is on two devices
-    detector = Streaming(None, lambda z: model.fc(z))
-    detector.weight = torch.ones(1, device=accelerator)
-    detector.mu = torch.zeros(3)
-    return detector.fit_features(*_on(accelerator)), accelerator
-
-
-@requires(cuda=1)
-@pytest.mark.parametrize(
-    "fit",
-    [
-        lambda m, a: (Streaming(m.features, m.fc).fit(loader()), CPU),
-        lambda m, a: (Streaming(m.features, lambda z: m.fc(z)).fit(loader()), CPU),
-        lambda m, a: (Streaming(m.features).fit_features(*_on(CPU)), CPU),
-        lambda m, a: (Streaming(lambda x: m.features(x.to(a))).fit(loader()), CPU),
-        lambda m, a: (Streaming(None).fit_features(*_on(a)), a),
-        _stale_state,
-    ],
-    ids=["head", "lambda head", "direct", "only the fit device", "no target", "stale state"],
-)
-def test_fit_that_accepts_any_device_puts_its_state_on_the_target(fit, accelerator):
-    # the target: the heads' device, else the model's (or the detector's), else the fit device,
-    # else the state stays with the data
-    detector, seen_on = fit(Model().to(accelerator), accelerator)
-
-    assert detector.seen_on == seen_on
-    assert detector.mu.device == accelerator
-    assert detector.device == accelerator
-
-
 def _raise_out_of_memory(*args):
     raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
 
 
-def _out_of_memory_when_fitting():
+def test_out_of_memory_in_fit_gets_a_hint():
     detector = Centroid(Model().features)
-    detector._fit_placed(_raise_out_of_memory, CPU, torch.zeros(8, 3), torch.zeros(8))
 
-
-def _out_of_memory_when_moved():
-    detector = Streaming(None, Model().fc)
-    detector._components_to = _raise_out_of_memory
-    detector.fit_features(torch.zeros(8, 3), torch.zeros(8))
-
-
-@pytest.mark.parametrize(
-    "fail, expected",
-    [
-        (_out_of_memory_when_fitting, "call _raise_out_of_memory with CPU tensors"),
-        (_out_of_memory_when_moved, "moving the fitted state of Streaming to cpu"),
-    ],
-    ids=["fitting", "moving the fitted state"],
-)
-def test_out_of_memory_in_fit_gets_a_hint(fail, expected):
     with pytest.raises(torch.cuda.OutOfMemoryError) as error:
-        fail()
+        detector._fit_placed(_raise_out_of_memory, CPU, torch.zeros(8, 3), torch.zeros(8))
 
     message = str(error.value)
-    assert expected in message and "TorchNearestNeighbors(device='cpu')" in message
+    assert "call _raise_out_of_memory with CPU tensors" in message
+    assert "TorchNearestNeighbors(device='cpu')" in message
     assert "CUDA out of memory." in message
 
 
@@ -500,42 +432,6 @@ def test_other_errors_are_not_taken_for_device_mismatches(fail):
         fail()
 
     assert not _device._is_device_error(error.value)
-
-
-class StreamingLayers(StructuredDetector):
-    """Takes its fit data on any device, through a fit method that no wrapper checks."""
-
-    _fit_accepts_any_device = True
-    _producer_name = "model"
-    _head_names = ("head",)
-    requires_fit = True
-
-    def __init__(self, model, head):
-        self.model = model
-        self.head = head
-        self.mu = None
-
-    def fit(self, data_loader):
-        z, y, fit_device = self._extract(data_loader)
-        self._fit_placed(self.fit_structured, fit_device, z, y)
-        return self
-
-    def fit_structured(self, z, y):
-        self.mu = z.mean(dim=0)
-        return self
-
-    def predict(self, x):
-        raise NotImplementedError
-
-
-@requires(cuda=1)
-def test_fit_that_no_wrapper_checks_puts_its_state_on_the_target(accelerator):
-    model = Model().to(accelerator)
-
-    detector = StreamingLayers(model.features, model.fc).fit(loader())
-
-    assert detector.mu.device == accelerator
-    assert detector.device == accelerator
 
 
 @requires(cuda=1)

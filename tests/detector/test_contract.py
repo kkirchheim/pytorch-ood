@@ -449,35 +449,13 @@ def test_fit_on_a_representation_creates_state_on_its_device(
     with torch.no_grad():
         z = getattr(detector, representation.producer)(x.to(accelerator))
     fit = getattr(detector, f"fit_{representation.kind}")
-    if detector.device is not None and not type(detector)._fit_accepts_any_device:
+    if detector.device is not None:
         with pytest.raises(DeviceMismatchError):
             fit(z.cpu(), y.cpu())
 
     fit(z, y.to(accelerator))
 
     _assert_holds_only_tensors_on(detector, accelerator)
-
-
-@requires(cuda=1)
-@pytest.mark.parametrize(
-    "case", _cases(lambda cls: _produced(cls) and cls._fit_accepts_any_device)
-)
-def test_fit_on_cpu_representations_moves_the_state_to_the_device_of_the_model(
-    case: DetectorCase, accelerator: torch.device
-):
-    """Such detectors take the (large) fit set on any device; the state ends where the detector
-    computes, which is also where an unpinned search puts its reference set."""
-    detector = case.detector(case.model().to(accelerator))
-    representation = _produced(type(detector))
-    x, y = _concatenated(case.make_fit_loader())
-    with torch.no_grad():
-        z = getattr(detector, representation.producer)(x.to(accelerator))
-
-    getattr(detector, f"fit_{representation.kind}")(z.cpu(), y)
-
-    _assert_holds_only_tensors_on(detector, accelerator)
-    scores = getattr(detector, f"predict_{representation.kind}")(z)
-    _assert_scores_on(scores, accelerator)
 
 
 def _close(actual: Tensor, expected: Tensor):
@@ -518,7 +496,7 @@ def test_a_model_moved_after_fit_is_not_followed_by_the_detector(
 ):
     """The tensors a detector holds were copied or created when it was built or fitted: a detector
     that holds some does not follow a model that is moved later. It says so on ``predict``, and on
-    ``fit`` (unless the class accepts fit data on any device) until it is moved too."""
+    ``fit`` until it is moved too."""
     model = case.model()
     detector = _fitted(case, model=model)
     model.to(accelerator)
@@ -531,7 +509,7 @@ def test_a_model_moved_after_fit_is_not_followed_by_the_detector(
     else:  # nothing to follow: the raw input is sent to the model
         _assert_scores_on(detector(x), accelerator)
 
-    if detector.requires_fit and elsewhere and not type(detector)._fit_accepts_any_device:
+    if detector.requires_fit and elsewhere:
         with pytest.raises(DeviceMismatchError, match=re.escape("detector.to(")):
             detector.fit(case.make_fit_loader())
     elif detector.requires_fit:

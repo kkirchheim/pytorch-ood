@@ -2,7 +2,6 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from pytorch_ood.api import DeviceMismatchError
 from pytorch_ood.detector import NNGuide
 from pytorch_ood.utils import TorchNearestNeighbors
 from tests.helpers import ClassificationModel, requires
@@ -77,15 +76,3 @@ def test_lambda_head_with_a_model_on_the_accelerator(accelerator):
     assert detector(x[:5].to(accelerator)).device == accelerator
     with pytest.warns(UserWarning, match="could not move"):
         detector.to(accelerator)
-
-
-@requires(cuda=1)
-def test_fit_features_sends_blocks_to_the_head(accelerator):
-    """CPU features with a head on the accelerator: the blocks are scored by the head where it is,
-    and the bank of an unpinned search ends there too."""
-    head = torch.nn.Linear(6, 4).to(accelerator)
-    detector = NNGuide(None, head, k=3, search=TorchNearestNeighbors(metric="inner_product"))
-    detector.fit_features(torch.randn(50, 6), torch.zeros(50, dtype=torch.long), batch_size=16)
-    assert detector.search.reference.device == accelerator
-    with pytest.raises(DeviceMismatchError, match="z is on cpu"):
-        detector.predict_features(torch.randn(4, 6))
