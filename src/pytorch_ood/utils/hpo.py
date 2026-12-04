@@ -7,38 +7,33 @@
 
 import logging
 import math
+from contextlib import contextmanager
 from itertools import product
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 
+from .. import _device
 from .._device import Device
 from ..api import Detector, FeaturesDetector, GradientDetector, LogitsDetector
-from .utils import TensorBuffer
+from .utils import _extract_outputs
 
 __all__ = ["GridSearch"]
 
 log = logging.getLogger(__name__)
 
 
-@torch.no_grad()
-def _extract_all(data_loader: DataLoader, detector: Detector):
-    """
-    Extract representations for *all* samples in a loader, keeping both ID and OOD.
-
-    Unlike :func:`pytorch_ood.utils.extract_features`, OOD samples are retained,
-    so the result can be scored against ID/OOD labels. The detector sends the inputs to the
-    device of its model; the representations are collected on the CPU.
-    """
-    buffer = TensorBuffer(device="cpu")
-    for x, y in data_loader:
-        z = detector._call_producer(x)
-        z = z.reshape(z.shape[0], -1)
-        buffer.append("z", z)
-        buffer.append("y", y)
-    return buffer.get("z"), buffer.get("y")
+@contextmanager
+def _out_of_memory_hint(
+    detector: Detector, method: str, device: torch.device, *the_set: Tensor
+) -> Iterator[None]:
+    """Re-raise an out-of-memory error with a hint on fitting large sets, as ``fit`` does."""
+    try:
+        yield
+    except torch.cuda.OutOfMemoryError as error:
+        raise _device.explain_out_of_memory(detector, device, the_set, error, method) from error
 
 
 class GridSearch:
@@ -180,25 +175,27 @@ class GridSearch:
             and getattr(self.detector, "model", None) is not None
         )
 
-        # the model outputs are extracted to the CPU; each candidate is fitted on the device the
-        # model returns them on, like fit(loader)
-        z_train = y_train = z_val = y_val = fit_device = None
+        # The model outputs are extracted once and placed, with their labels, on the device the
+        # model returns them on, like in fit(loader). A detector whose state or head is elsewhere
+        # raises in fit_<kind> or predict_<kind>; nothing is moved for it.
+        z_train = y_train = z_val = y_val = None
         if cached_features or cached_logits:
+            name = "encoder" if cached_features else "model"
+            producer = getattr(self.detector, name)
+            cls = type(self.detector).__name__
             if self.detector.requires_fit:
-                z_train, y_train, fit_device = self.detector._extract(self.fit_loader)
-            z_val, y_val = _extract_all(self.val_loader, self.detector)
+                z, y, device = _extract_outputs(self.fit_loader, producer, name, cls, False)
+                method = self._fit_method(cached_features)
+                with _out_of_memory_hint(self.detector, method, device, z, y):
+                    z_train, y_train = z.to(device), y.to(device)
+            z, y, device = _extract_outputs(self.val_loader, producer, name, cls, True)
+            z_val, y_val = z.to(device), y.to(device)
 
         self.results_ = []
-        z_val_placed = None
         for params in self._candidates():
             self.detector.set_hyperparameters(**params)
-            self._fit(cached_features, cached_logits, z_train, y_train, fit_device)
-            if z_val is not None and z_val_placed is None:
-                # placed after the first fit, which may give the detector its device; candidates
-                # differ in hyperparameters only, so later fits create their state there too
-                target = self.detector._scoring_device(self.device)
-                z_val_placed = z_val if target is None else z_val.to(target)
-            score = self._predict_score(cached_features, cached_logits, z_val_placed, y_val)
+            self._fit(cached_features, cached_logits, z_train, y_train)
+            score = self._predict_score(cached_features, cached_logits, z_val, y_val)
             self.results_.append({"params": params, "score": score})
 
             # never select a non-finite score (e.g. NaN from a degenerate candidate)
@@ -221,22 +218,26 @@ class GridSearch:
         # Leave the detector consistently configured AND fitted for the best params
         # (the last candidate evaluated is generally not the best one).
         self.detector.set_hyperparameters(**self.best_params_)
-        self._fit(cached_features, cached_logits, z_train, y_train, fit_device)
+        self._fit(cached_features, cached_logits, z_train, y_train)
         return self.best_params_
 
-    def _fit(self, cached_features, cached_logits, z_train, y_train, fit_device) -> None:
+    @staticmethod
+    def _fit_method(cached_features: bool) -> str:
+        return "fit_features" if cached_features else "fit_logits"
+
+    def _fit(self, cached_features, cached_logits, z_train, y_train) -> None:
         detector = self.detector
         if not detector.requires_fit:
             return
-        if cached_features:
-            detector._fit_placed(detector.fit_features, fit_device, z_train, y_train)
-        elif cached_logits:
-            detector._fit_placed(detector.fit_logits, fit_device, z_train, y_train)
+        if cached_features or cached_logits:
+            method = self._fit_method(cached_features)
+            with _out_of_memory_hint(detector, method, z_train.device, z_train, y_train):
+                getattr(detector, method)(z_train, y_train)
         else:
             detector.fit(self.fit_loader)
 
     def _predict_score(self, cached_features, cached_logits, z_val, y_val) -> float:
-        """:param z_val: the cached validation set, on the device the detector scores it on"""
+        """:param z_val: the cached validation set, on the device the model returned it on"""
         if cached_features:
             return self._score_or_nan(self.detector.predict_features(z_val), y_val)
 

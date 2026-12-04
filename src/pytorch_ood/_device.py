@@ -359,26 +359,50 @@ def call_producer(
     try:
         return fn(x)
     except RuntimeError as error:
-        if not _is_device_error(error):
-            raise
-        where = (
-            f"were sent to {device}, {why}"
-            if device is not None
-            else f"stayed on {x.device}: {why}"
+        explained = explain_call_error(
+            error, type(detector).__name__, name, device, why, x.device, own_code=call is not None
         )
-        cls = type(detector).__name__
-        if call is None:
-            message = (
-                f"Calling `{name}` of {cls} failed with a device mismatch. The inputs {where}. "
-                f"If `{name}` computes elsewhere, move the inputs or the model yourself."
-            )
-        else:
-            # `call` may be the detector's own scoring code, so the cause may lie there too
-            message = (
-                f"A device mismatch occurred while {cls} computed with `{name}`. "
-                f"The inputs {where}."
-            )
-        raise DeviceMismatchError(f"{message}\nOriginal error: {error}") from error
+        if explained is None:
+            raise
+        raise explained from error
+
+
+def explain_call_error(
+    error: RuntimeError,
+    cls: str,
+    name: str,
+    device: Optional[torch.device],
+    why: str,
+    x_device: torch.device,
+    own_code: bool = False,
+) -> Optional[DeviceMismatchError]:
+    """
+    The explanation for ``error``, raised by a call of the producer, if it is a device mismatch:
+    where the inputs were sent and why. ``None`` otherwise.
+
+    :param cls: name of the detector's class
+    :param name: attribute of the producer
+    :param device: where the inputs were sent, ``None`` if they were not moved
+    :param why: how ``device`` was found
+    :param x_device: where the inputs were when the call failed
+    :param own_code: whether the detector's own code was called with the inputs, which may cause
+        the mismatch itself
+    """
+    if not _is_device_error(error):
+        return None
+    where = (
+        f"were sent to {device}, {why}" if device is not None else f"stayed on {x_device}: {why}"
+    )
+    if not own_code:
+        message = (
+            f"Calling `{name}` of {cls} failed with a device mismatch. The inputs {where}. "
+            f"If `{name}` computes elsewhere, move the inputs or the model yourself."
+        )
+    else:
+        message = (
+            f"A device mismatch occurred while {cls} computed with `{name}`. The inputs {where}."
+        )
+    return DeviceMismatchError(f"{message}\nOriginal error: {error}")
 
 
 def explain_head_error(

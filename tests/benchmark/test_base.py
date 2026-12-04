@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from pytorch_ood.api import Detector, FeaturesDetector
+from pytorch_ood.api import Detector, DeviceMismatchError, FeaturesDetector
 from pytorch_ood.benchmark import Benchmark
 from pytorch_ood.benchmark import base as base_module
 from pytorch_ood.detector import EnergyBased, MahalanobisODIN, MaxSoftmax
@@ -487,6 +487,32 @@ def test_evaluate_scores_cached_outputs_on_the_given_device(accelerator, monkeyp
     )
 
     assert seen == [accelerator, torch.device("cpu")]
+
+
+class WithHead(FeaturesDetector):
+    _head_names = ("head",)
+
+    def __init__(self, encoder, head):
+        self.encoder = encoder
+        self.head = head
+
+    def predict_features(self, z):
+        return -self.head(z).max(dim=1).values
+
+
+@requires(cuda=1)
+def test_cached_outputs_for_a_head_whose_device_cannot_be_read_need_the_device(accelerator):
+    """Such a detector has no device, so the cached outputs stay on the CPU unless ``device`` is
+    given; the head then fails with the explained error."""
+    head = nn.Linear(2, 2).to(accelerator)
+    detector = WithHead(CountingLinear().to(accelerator), lambda z: head(z))
+
+    with pytest.raises(DeviceMismatchError, match="`head`, whose device cannot be read"):
+        ToyBenchmark().evaluate(detector, **LOADER)
+
+    with pytest.warns(UserWarning, match="could not move `head`"):
+        results = ToyBenchmark().evaluate(detector, **LOADER, device=accelerator)
+    assert all(0 <= r["AUROC"] <= 1 for r in results)
 
 
 class CallsItsModel(Detector):

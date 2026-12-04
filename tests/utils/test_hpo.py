@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from pytorch_ood.api import Detector, FeaturesDetector
+from pytorch_ood.api import Detector, DeviceMismatchError, FeaturesDetector
 from pytorch_ood.detector import GEN, KNN, ReAct
 from pytorch_ood.metrics import AUROC, FPRAtTPR, MetricCollection
 from pytorch_ood.utils import GridSearch
@@ -422,10 +422,33 @@ def test_search_fits_a_detector_with_state_on_the_device_of_its_model(accelerato
     _assert_same_search(on_device, expected)
 
 
+def test_search_does_not_move_a_detector_that_is_elsewhere_than_the_model():
+    detector = _WeightedFeatureDetector()
+    detector.scale = torch.ones(1, device="meta")  # own state on another device
+    loader = DataLoader(_make_fit_dataset(), batch_size=64)
+
+    with pytest.raises(DeviceMismatchError, match="is on cpu, but .* computes on meta"):
+        GridSearch(detector, loader, DataLoader(_make_val_dataset(), batch_size=64)).run()
+
+    assert detector.scale.device == torch.device("meta")
+
+
+def test_search_explains_a_device_mismatch_in_the_model_call():
+    def fail(x):
+        raise RuntimeError("Expected all tensors to be on the same device, but found two")
+
+    detector = GEN(fail)
+
+    with pytest.raises(DeviceMismatchError, match="Calling `model` of GEN failed") as error:
+        GridSearch(detector, None, DataLoader(_make_val_dataset(), batch_size=64)).run()
+
+    assert "stayed on cpu: no device could be read from `model`" in str(error.value)
+
+
 @requires(cuda=1)
 def test_search_scores_cached_outputs_on_the_given_device(accelerator, monkeypatch):
-    """Without a device of its own, a detector scores the cached outputs on ``device``, or, if
-    that is not given, where the model computed them."""
+    """Without a device of its own, a detector scores the cached outputs where the model computed
+    them: on ``device`` if given, else where the model is."""
     seen = []
     predict_logits = GEN.predict_logits
 
@@ -447,7 +470,7 @@ def test_search_scores_cached_outputs_on_the_given_device(accelerator, monkeypat
 
     seen.clear()
     GridSearch(GEN(_model().to(accelerator)), None, val_loader, hyperparameter_space=space).run()
-    assert seen and set(seen) == {torch.device("cpu")}
+    assert seen and set(seen) == {accelerator}
 
 
 class _CallsItsModel(Detector):

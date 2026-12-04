@@ -22,7 +22,7 @@ from pytorch_ood.api import (
     LogitsDetector,
 )
 from pytorch_ood.metrics import OODMetrics
-from pytorch_ood.utils import TensorBuffer
+from pytorch_ood.utils.utils import _extract_outputs
 
 _CACHE_VERSION = 2
 
@@ -169,27 +169,6 @@ class Benchmark(ABC):
 
         return payload
 
-    @staticmethod
-    def _extract_representation(
-        data_loader: DataLoader,
-        detector: Detector,
-        representation: str,
-    ) -> Dict:
-        buffer = TensorBuffer(device="cpu")
-
-        with torch.no_grad():
-            for x, y in data_loader:
-                # the detector sends the inputs to the device of its model
-                z = detector._call_producer(x)
-                z = z.reshape(z.shape[0], -1)
-                buffer.append(representation, z)
-                buffer.append("label", y)
-
-        return {
-            representation: buffer.get(representation),
-            "label": buffer.get("label"),
-        }
-
     def _get_representation_cache(
         self,
         split: str,
@@ -204,7 +183,8 @@ class Benchmark(ABC):
         identities: Dict,
     ) -> Dict:
         self._ensure_cache_state()
-        producer = getattr(detector, detector._producer_name)
+        name = "model" if representation == "logits" else "encoder"
+        producer = getattr(detector, name)
         # a bound method is a new object on every access, so its id says nothing: use its parts
         owner = getattr(producer, "__self__", producer)
         local_key = (representation, id(owner), getattr(producer, "__func__", None))
@@ -245,11 +225,11 @@ class Benchmark(ABC):
         payload = None if path is None else self._load_disk_cache(path, entry, num_samples)
 
         if payload is None:
-            data = self._extract_representation(
-                data_loader=data_loader,
-                detector=detector,
-                representation=representation,
+            # inputs are sent to the device of the producer; the outputs are kept on the CPU
+            z, y, _ = _extract_outputs(
+                data_loader, producer, name, type(detector).__name__, keep_ood=True
             )
+            data = {representation: z, "label": y}
             payload = {"data": data}
             if path is not None:
                 payload["metadata"] = {
@@ -303,10 +283,13 @@ class Benchmark(ABC):
     @staticmethod
     def _on_target(detector: Detector, cached: Tensor, device: Optional[Device]) -> Tensor:
         """
-        A copy of a cached representation where the detector scores it, see
-        ``Detector._scoring_device``. The cached tensor itself stays on the CPU.
+        A copy of a cached representation on the detector's device, else on ``device``, else the
+        cached tensor itself, on the CPU. Not on the device the model returned it on: with a hit
+        in the disk cache, the model was not called, and the result must not depend on that.
         """
-        target = detector._scoring_device(device)
+        target = detector.device
+        if target is None:
+            target = device
         return cached if target is None else cached.to(target)
 
     def _evaluate_logits(
@@ -440,7 +423,8 @@ class Benchmark(ABC):
         :param device: device to move the detectors and their models to with
             :meth:`Detector.to() <pytorch_ood.api.Detector.to>`. By default, they stay where
             they are: inputs are sent to the model of each detector, and cached model outputs
-            to the detector.
+            to the device of the detector. A detector without a device scores them on the CPU, or
+            on ``device`` if it is given.
         :param cache: keep the model outputs on the benchmark instance for later calls
         :param cache_dir: optional directory for file-backed caches. Requires ``cache_key``,
             otherwise a warning is issued and ``cache_dir`` is ignored.

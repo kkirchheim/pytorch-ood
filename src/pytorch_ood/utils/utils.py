@@ -28,6 +28,7 @@ from torch.nn import Module
 from torch.utils.data import DataLoader
 from typing_extensions import Self
 
+from .. import _device
 from ..api import ModelModeException
 
 log = logging.getLogger(__name__)
@@ -607,6 +608,57 @@ def extract_features(
     z = buffer.get("embedding")
     y = buffer.get("label")
     return z, y
+
+
+def _extract_outputs(
+    data_loader: DataLoader,
+    producer: Callable[[Tensor], Tensor],
+    name: str,
+    cls: str,
+    keep_ood: bool,
+) -> Tuple[Tensor, Tensor, torch.device]:
+    """
+    The outputs of the producer of a detector for the samples of ``data_loader``, for the drivers
+    (benchmark, GridSearch). Inputs are sent to the device of ``producer``
+    (:func:`pytorch_ood._device.device_of`), or not moved if it cannot be read. A device mismatch
+    in the call is explained.
+
+    :param producer: the ``model`` or ``encoder`` of the detector
+    :param name: the attribute that holds ``producer``, for error messages
+    :param cls: the name of the detector's class, for error messages
+    :param keep_ood: keep the OOD samples (labels below zero); otherwise they are dropped with a
+        warning, see :func:`_id_batches`
+    :return: tuple ``(z, y, device)``: the outputs flattened per sample and their labels, both on
+        the CPU, and the device the producer returned its first output on
+    :raises ValueError: if OOD samples are dropped and no ID sample is left
+    """
+    device = _device.device_of(producer)
+    why = (
+        f"the device of `{name}`"
+        if device is not None
+        else f"no device could be read from `{name}`"
+    )
+    batches = data_loader if keep_ood else _id_batches(data_loader)
+    buffer = TensorBuffer(device="cpu")
+    output_device = None
+
+    with torch.no_grad():
+        for x, y in batches:
+            if device is not None:
+                x = x.to(device)
+            try:
+                z = producer(x)
+            except RuntimeError as error:
+                explained = _device.explain_call_error(error, cls, name, device, why, x.device)
+                if explained is None:
+                    raise
+                raise explained from error
+            if output_device is None:
+                output_device = z.device
+            buffer.append("z", z.reshape(len(z), -1))
+            buffer.append("y", y)
+
+    return buffer.get("z"), buffer.get("y"), output_device
 
 
 @torch.no_grad()

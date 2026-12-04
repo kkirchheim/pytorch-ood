@@ -408,24 +408,6 @@ class Detector(ABC):
         _device.check_fit_device(self, fit_device)
         return fit_device
 
-    def _scoring_device(self, device: Optional[_device.Device]) -> Optional[torch.device]:
-        """
-        Where a driver (benchmark, GridSearch) sends cached representations: the detector's
-        device, else ``device``, else, for a class with a head, the device raw inputs are sent
-        to, else ``None`` (they stay on the CPU).
-        """
-        own = self.device
-        if own is not None:
-            return own
-        if device is not None:
-            return torch.device(device)
-        if self._head_names:
-            # a head whose device cannot be read (a lambda) computes where the model is, so
-            # the representations go there, as they would on the raw path
-            return _device.producer_device(self)[0]
-        # nothing to compute with on a device: scored where the representations are
-        return None
-
     def _components_to(self, device: torch.device) -> None:
         """
         Forward ``device`` to components that place their own data, such as a nearest-neighbor

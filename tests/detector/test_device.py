@@ -298,22 +298,6 @@ def test_features_for_a_head_on_another_device_raise():
         detector.predict_features(torch.randn(2, 3))
 
 
-@pytest.mark.parametrize(
-    "build, given, expected",
-    [
-        (lambda m: Centroid(None, weight=torch.ones(1, device=META)), None, META),
-        (lambda m: Centroid(m.features), CPU, CPU),
-        (lambda m: WithHead(m.features, lambda z: m.fc(z)), None, META),
-        (lambda m: Centroid(m.features), None, None),
-    ],
-    ids=["detector device", "given device", "lambda head: the model's device", "no device"],
-)
-def test_drivers_send_cached_representations_to_the_scoring_device(build, given, expected):
-    detector = build(Model().to(META))
-
-    assert detector._scoring_device(given) == expected
-
-
 # --- fit(loader) and raw inputs -----------------------------------------------------------------
 
 
