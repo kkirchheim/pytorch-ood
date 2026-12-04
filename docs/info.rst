@@ -72,13 +72,6 @@ samples (also called *known* data) are assigned target class labels greater
 than or equal to zero (:math:`>= 0`). Out-of-distribution
 data samples (also called *unknown* data), whether available during training or not, are
 assigned target values less than zero (:math:`< 0`).
-We aim to make usage user-friendly.
-Sometimes, this comes at the price of performance.
-
-In some cases, we might, for example, move tensors from one device to another so that computations
-do not throw exceptions because of a device mismatch. While letting users manage tensor device placement on their own could lead to
-better performance, it would place more burden on them.
-=======
 
 
 4) Model Mode is the User's Responsibility
