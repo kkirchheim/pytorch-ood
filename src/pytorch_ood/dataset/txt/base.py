@@ -55,7 +55,7 @@ class TextDatasetBase(Dataset):
         path = os.path.join(self.root, filename)
 
         if download:
-            download_url(url, self.root, filename, md5)
+            self._download(url, filename, md5)
         elif not check_integrity(path, md5):
             raise RuntimeError(
                 f"{path} not found or corrupted. You can use download=True to download it."
@@ -63,6 +63,12 @@ class TextDatasetBase(Dataset):
 
         self._data, self._targets = self._load_data(path)
         log.debug(f"Loaded {len(self._data)} samples")
+
+    def _download(self, url: str, filename: str, md5: str) -> None:
+        """
+        Downloads the file to ``root`` if it is not found there.
+        """
+        download_url(url, self.root, filename, md5)
 
     def _load_data(self, path: str) -> Tuple[List[Any], List[int]]:
         """

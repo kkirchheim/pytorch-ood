@@ -74,6 +74,15 @@ from .img import (
     PhaKIR_OpenMIBOOD,
     StanfordCars_SSB,
 )
+from .txt import (
+    Computer_TrustworthyAI,
+    IMDB_TrustworthyAI,
+    NewsCategory_TrustworthyAI,
+    Politics_TrustworthyAI,
+    Sports_TrustworthyAI,
+    SST2_TrustworthyAI,
+    Yelp_TrustworthyAI,
+)
 
 __all__ = [
     "Benchmark",
@@ -90,4 +99,11 @@ __all__ = [
     "CUB_SSB",
     "StanfordCars_SSB",
     "Aircraft_SSB",
+    "NewsCategory_TrustworthyAI",
+    "Computer_TrustworthyAI",
+    "Politics_TrustworthyAI",
+    "Sports_TrustworthyAI",
+    "SST2_TrustworthyAI",
+    "IMDB_TrustworthyAI",
+    "Yelp_TrustworthyAI",
 ]

@@ -68,3 +68,31 @@ benchmark lists which datasets are affected and explains how to prepare them.
    MIDOG (microscopy / mitosis) <benchmarks/midog_openmibood>
    PhaKIR (surgical video) <benchmarks/phakir_openmibood>
    OASIS-3 (brain MRI) <benchmarks/oasis3_openmibood>
+
+
+TrustworthyAI
+-------------
+
+Text classification benchmarks proposed in
+*Classical Out-of-Distribution Detection Methods Benchmark in Text Classification Tasks*
+(`ACL SRW 2023 <https://aclanthology.org/2023.acl-srw.20>`_).
+With News Category as ID data, the OOD data ranges from similar headlines to texts in other languages. In the others,
+three datasets take turns as ID data, with either different topics (20 Newsgroups) or the same task on data
+from different sources (SST-2, IMDB and Yelp).
+
+The data is downloaded from the `repository of the authors <https://github.com/mateuszbaransanok/TrustworthyAI>`_,
+which contains the random splits used in the paper. This requires ``gdown``.
+
+The ``transform`` receives a :class:`str`. For :meth:`evaluate <pytorch_ood.benchmark.Benchmark.evaluate>`, it has
+to return a tensor of fixed length, for example token indices with padding.
+
+.. toctree::
+   :maxdepth: 1
+
+   News Category <benchmarks/newscategory_trustworthyai>
+   20 Newsgroups Computer <benchmarks/computer_trustworthyai>
+   20 Newsgroups Politics <benchmarks/politics_trustworthyai>
+   20 Newsgroups Sports <benchmarks/sports_trustworthyai>
+   SST-2 <benchmarks/sst2_trustworthyai>
+   IMDB <benchmarks/imdb_trustworthyai>
+   Yelp Polarity <benchmarks/yelp_trustworthyai>
