@@ -405,6 +405,16 @@ The original workshop paper:
 +-------------+---------------------------------------------------------------------------------------------------------------------------+------+-----------------+
 | NewsGroup20 | Texts from different newsgroups, as used by Hendrycks et al. in the OOD baseline paper.                                   |      |                 |
 +-------------+---------------------------------------------------------------------------------------------------------------------------+------+-----------------+
+| SST2        | Movie review phrases with binary sentiment labels, as distributed with GLUE.                                              | 2013 | [#SST2]_        |
++-------------+---------------------------------------------------------------------------------------------------------------------------+------+-----------------+
+| IMDB        | Movie reviews with binary sentiment labels.                                                                               | 2011 | [#IMDB]_        |
++-------------+---------------------------------------------------------------------------------------------------------------------------+------+-----------------+
+| CLINC150    | Queries with 150 intents, and out-of-scope queries.                                                                       | 2019 | [#CLINC150]_    |
++-------------+---------------------------------------------------------------------------------------------------------------------------+------+-----------------+
+| RTE         | Sentence pairs for textual entailment, as distributed with GLUE.                                                          | 2019 | [#RTE]_         |
++-------------+---------------------------------------------------------------------------------------------------------------------------+------+-----------------+
+| SNLI        | Sentence pairs for natural language inference.                                                                            | 2015 | [#SNLI]_        |
++-------------+---------------------------------------------------------------------------------------------------------------------------+------+-----------------+
 
 
 **Augmentation Methods**:
@@ -523,6 +533,16 @@ The legal implications of using pre-trained models in commercial services are, t
 .. [#Chars74k] de Campos, T. E., et al. (2009). Character recognition in natural images. In Proceedings of the International Conference on Computer Vision Theory and Applications (VISAPP).
 
 .. [#Multi30k] Elliott, D., et al. (2016). Multi30k: Multilingual english-german image descriptions. Proceedings of the 5th Workshop on Vision and Language.
+
+.. [#SST2] Socher, R., et al. (2013). Recursive deep models for semantic compositionality over a sentiment treebank. EMNLP.
+
+.. [#IMDB] Maas, A. L., et al. (2011). Learning word vectors for sentiment analysis. ACL.
+
+.. [#CLINC150] Larson, S., et al. (2019). An evaluation dataset for intent classification and out-of-scope prediction. EMNLP.
+
+.. [#RTE] Wang, A., et al. (2019). GLUE: A multi-task benchmark and analysis platform for natural language understanding. ICLR.
+
+.. [#SNLI] Bowman, S. R., et al. (2015). A large annotated corpus for learning natural language inference. EMNLP.
 
 .. [#WikiText2] Merity, S., et al. (2016). Pointer sentinel mixture models. `ArXiv <https://arxiv.org/abs/1609.07843>`__
 
