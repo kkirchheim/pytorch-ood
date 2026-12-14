@@ -309,7 +309,7 @@ class LanguageDetection(_TrustworthyAIDataset):
     info = DatasetInfo(
         task=Task.CLASSIFICATION,
         roles={Role.OOD_TEST},
-        license=None,
+        license="CC0-1.0",
         homepage="https://www.kaggle.com/datasets/basilb2s/language-detection",
         ai_coded=True,
     )
