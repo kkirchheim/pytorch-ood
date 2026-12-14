@@ -130,6 +130,16 @@ Text
    datasets/wmt16sentences
    datasets/wikitext2
    datasets/wikitext103
+   datasets/sst2
+   datasets/imdb
+   datasets/clinc150
+   datasets/rte
+   datasets/snli
+   datasets/yelppolarity
+   datasets/newscategory
+   datasets/twittertopic
+   datasets/languagedetection
+   datasets/newsgroup20raw
 
 
 Audio
